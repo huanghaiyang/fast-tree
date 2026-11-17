@@ -401,6 +401,10 @@ export function defaultParams() {
       shape: 'oval',        // 程序化叶形: oval/birch/lance/needle/maple/oak/palmate/cordate
       segments: 5,
       curl: 0.18,          // 纵向弯曲
+      // 随机卷曲: 逐片叶子随机挑一个卷曲模板 (正负都有), 模拟枯萎/病态叶。
+      // 0 = 关闭 (= 所有叶子共用同一个模板, 几何与旧版逐字节一致);
+      // 1 ≈ 附加 ±0.25 个"半叶长"的弓弯 (原 curl 只有 0.18, 所以 1 已经相当夸张)。
+      curlRandom: 0,
       fold: 0.28,          // 横向 V 形折叠
       startT: 0,           // 分布起始位置: 默认 0 = 从枝条基部开始长叶
       endT: 1.0,
@@ -649,6 +653,9 @@ export function defaultParams() {
       modelRotation: 0,      // 花朵模型绕花面法线旋转 (度); 贴图偏移导致花梗反方向时用 ±180 校正
       segments: 3,           // 程序化花形分段
       curl: 0.1,
+      // 随机卷曲 (花朵): 与树叶同一套机制 —— 逐朵随机挑卷曲模板, 模拟萎蔫/病态的花。
+      // 0 = 关闭; 1 ≈ 附加 ±0.25 个"半花长"的卷曲。
+      curlRandom: 0,
       fold: 0.05,
       petiole: 0,
       cardCurl: 0.1,

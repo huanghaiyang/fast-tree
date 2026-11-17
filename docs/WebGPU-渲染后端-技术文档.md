@@ -600,3 +600,52 @@ node scripts/shot-receiver.mjs   # 可选: 5274 端口，把每步截图落到 .
 2. 没有重复绘制：真正每帧的调用数在 `drawCalls/frameCalls` 里，同一帧稳定；
 3. 唯一"坏处"是 HUD 数字一直涨、看起来像漏了清理 —— 属于**展示口径**问题，
    一旦改成累计口径之外的字段，WebGL/WebGPU 的读数就会重新可比。
+
+## 8. 材质球预览在 WebGPU 下失败：复用一个 GPUDevice，再逐个拆掉四层死因
+
+> 现象：面板「材质球预览」在 WebGPU 后端下是一个**黑圆**（既不报错也不出图），
+> 切到 WebGL 后端就正常。2026-11 修复，树皮 / 树叶 / 花朵三类预览在 WebGPU 下均出图。
+
+### 8.1 结论（按修复顺序）
+
+| # | 死因 | 证据 | 修法 |
+| --- | --- | --- | --- |
+| ① | 本机**根本没有第二个 WebGPU 设备** | `navigator.gpu.requestAdapter()` 第二次调用 5s 仍是 pending（`window.__gpuProbe = {state:'pending'}`），`requestDevice` 根本走不到；而额外开 WebGL 上下文会被浏览器以"页面已导致上下文丢失"拒绝 | 把**主 renderer 的 `GPUDevice`** 传给 `new WebGPURenderer({ device })`（three 的 `WebGPUBackend` L213 判 `parameters.device === undefined` 才 `requestAdapter`，L254 直接用传入的 device） |
+| ② | 预览球顶点属性 10 个 > WebGPU 上限 8 | 控制台：`Vertex buffer count (10) exceeds the maximum number of vertex buffers (8)` + `[Invalid RenderPipeline]` | 预览几何也走主场景同一套 `interleaveGpuAttributes()`（10 → 5） |
+| ③ | 主贴图还没解码完就渲染 | 首次 `renderer.render()` 抛 `TypeError: Cannot read properties of null (reading 'complete')`（three `renderers/common/Textures.js` L403 在上传时读 `image.complete`，而 texture.image 还是 null）；就算不抛，未就绪贴图的 alpha 采样为 0，配合 `alphaTest=0.4` 会把整球的片元全部裁掉 | 轮询 `texture.image` 到位再画（40×120ms 上限），彻底失败（404）则把主贴图换成 1×1 白图兜底，至少"有球" |
+| ④ | 球面把 256² 叶卡压进 96px，mipmap 把 alpha 平均掉 | 把 `alphaTest` 临时置 0 时球可见但"无叶纹"；置 0.4 时整球消失 —— 说明 alpha 被 mip 平均到 0.4 以下 | 预览专用的叶/花贴图关 `generateMipmaps`、`minFilter = LinearFilter`（贴图是预览材质自己 new 出来的实例，不影响主场景） |
+
+②③④ 是**同一条因果链的三段**：修好 ① 之后才看得见 ②，修好 ② 之后才看见 ③ 的 TypeError，修好 ③ 之后才看见 ④ 的 alpha 塌陷。
+
+### 8.2 代码位置
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/core/rendererBackend.js` | 新增模块级 `activeBackend` + `setActiveBackend()` / `getActiveBackend()`：登记"当前主后端"，供需要第二个画布的功能复用 device |
+| `src/components/Viewport.vue` | `mountScene()` 里 `setActiveBackend(null)`（先清旧，避免复用已销毁的 device），`backend` 建好后 `state.renderBackend = …` 紧随 `setActiveBackend(backend)` |
+| `src/core/materialPreview.js` | `boot()` 里 `new WebGPURenderer({ canvas, alpha, antialias, device })`；`initWithTimeout(r, 6000)`；`nodeMod.interleaveGpuAttributes(mesh.geometry)`；`new THREE.Mesh(geo, null)`（不能 `new Mesh(null, null)`，Mesh 构造函数会立即读 `geometry.morphAttributes`）；新增 `renderWhenTextureReady()` 与 `whiteFallback()` |
+| `src/components/panels/MaterialPreview.vue` | 传 `nodeBackend`、`mountKey` + canvas `:key`（上下文类型不能原地切换，切后端必须换 canvas 节点）、`watch(state.renderBackend)` 重建、`errors` 回显 |
+
+### 8.3 实测（本机 Chrome，2026-11-17）
+
+| 场景 | 结果 |
+| --- | --- |
+| `?fresh=44&renderer=webgpu` → 树叶页签 | 材质球出图（紫白叶纹球），`FPS 50`，树 689 枝 / 206,668 面 |
+| 同页 → 花朵页签 | 花卡球出图（奶白花瓣） |
+| 同页 → 材质页签 | 树皮球出图（棕色木纹） |
+| `?fresh=45&renderer=webgl` → 三类页签 | 回归正常（`FPS 36`），无报错 |
+| 截图 | `.shots/mp-leaf-44.png`、`.shots/mp-flower-44.png`、`.shots/mp-clean-bark.png`、`.shots/mp-webgl-regress.png`；失败现场 `.shots/mp-webgpu-1.png`（黑球 + TypeError）、`.shots/mp-webgpu-2/3.png` |
+
+### 8.4 已知限制（写清，不粉饰）
+
+1. **每个预览实例各自 `new WebGPURenderer`，共享同一个 `GPUDevice`**。three 允许一 device 多 renderer，但
+   每个 renderer 有自己的 pipeline cache / 绑定组缓存，所以同时挂多个球会多一份编译与显存开销。
+   面板同一时刻只显示一个球（各页签互斥），因此按当前 UI 不会叠加。
+2. **预览依赖主 device 的生命周期**。主 renderer 销毁（切后端 / 重建场景）时，`MaterialPreview.vue`
+   会先 `disposePreviews()` 再重建，顺序不能反：`rendererBackend.setActiveBackend(null)` 也是为这条服务。
+3. **本机环境限制（不是 bug）**：同一浏览器开多个 WebGPU 标签页会互相抢 device ——
+   实测开到约 10 个后新标签直接空白（`nodes=0`）或 `requestAdapter` 永久 pending。
+   上屏验证时保持**只有一个** WebGPU 标签页。
+4. 预览仍是"独立小渲染器"，不是主场景的离屏 RT 复用；若将来设备上限更严，备选方案是
+   "主 renderer 渲到 RenderTarget + 异步读回 + putImageData"，代价是要自己处理色调映射 / 色彩空间
+   （RT 默认不套 ACES/sRGB，预览会偏暗偏灰）。

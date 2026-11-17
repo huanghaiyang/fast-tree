@@ -18,6 +18,8 @@
       hint="绕花面法线旋转整张花卡; 贴图偏移导致花梗方向相反时用 180° 校正" />
     <SliderRow label="花朵分段" v-model="f.segments" :min="2" :max="12" :step="1" />
     <SliderRow label="花朵纵向弯曲" v-model="f.curl" :min="-0.6" :max="0.6" :step="0.01" />
+    <SliderRow label="随机卷曲 (枯萎)" v-model="f.curlRandom" :min="0" :max="1" :step="0.01"
+      hint="逐朵随机挑选卷曲幅度与方向, 模拟萎蔫/病态花; 0 = 全部同形" />
     <SliderRow label="花朵横向折叠" v-model="f.fold" :min="-0.4" :max="0.8" :step="0.01" />
     <SliderRow label="花朵柄长比例" v-model="f.petiole" :min="0" :max="0.4" :step="0.01" />
     <SliderRow label="卡片卷曲" v-model="f.cardCurl" :min="-0.6" :max="0.6" :step="0.01" />

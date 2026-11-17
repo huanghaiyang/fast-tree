@@ -156,6 +156,8 @@ export const CONDITIONS = {
   'flower.twist': { 'flower.enabled': true },
   'flower.segments': { 'flower.enabled': true },
   'flower.curl': { 'flower.enabled': true },
+  // 随机卷曲只改"抽到哪一档模板", 花朵默认关闭时没有花朵几何可比 -> 必须先开花的开关
+  'flower.curlRandom': { 'flower.enabled': true },
   'flower.fold': { 'flower.enabled': true },
   'flower.petiole': { 'flower.enabled': true },
   'flower.cardCurl': { 'flower.enabled': true },

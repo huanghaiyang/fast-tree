@@ -315,7 +315,9 @@ onMounted(async () => {
  * @returns {Promise<void>}
  */
 async function mountScene(opts = {}) {
-  const { createRenderer } = await import('../core/rendererBackend.js')
+  const { createRenderer, setActiveBackend } = await import('../core/rendererBackend.js')
+  // 先清掉旧后端: 旧 device 可能马上要随旧 scene 一起销毁, 不能让预览去复用一个已销毁的设备
+  setActiveBackend(null)
   const mode = (state.params.scene && state.params.scene.renderer) || 'auto'
   // createRenderer 内部已处理"WebGPU 不可用 -> 回退 WebGL", 不会 throw。
   const backend = await createRenderer({ mode })
@@ -333,6 +335,9 @@ async function mountScene(opts = {}) {
     return
   }
   state.renderBackend = backend.backendName
+  // 把"当前后端"登记到 rendererBackend 模块: 材质球预览需要复用主 renderer 的 GPUDevice
+  // (第二个 WebGPU 设备在本机会永久挂起, 额外的 WebGL 上下文会被浏览器拒绝)。
+  setActiveBackend(backend)
   scene = new TreeScene(host.value, {
     onStats: (s) => { state.stats = s; state.ready = true },
     onShaderError: (msg) => { state.shaderError = msg },

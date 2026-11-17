@@ -33,6 +33,27 @@
 import * as THREE from 'three'
 
 /**
+ * 当前生效的后端 (供"需要第二个画布"的小功能复用, 例如材质球预览)。
+ *
+ * 为什么需要它: 本机实测**第二个 WebGPU 设备会永久挂起** (navigator.gpu.requestAdapter()
+ * 的 Promise 永远不 resolve, 主场景已经拿走 adapter 之后), 而额外的 WebGL 上下文又会
+ * 被浏览器按"页面已导致上下文丢失"拒绝。所以预览这类小画布只能**复用主后端**:
+ * WebGPU 下把主 renderer 的 GPUDevice 传给 WebGPURenderer({ device }), 由 three 跳过
+ * requestAdapter (见 WebGPUBackend.js L213 分支), 多个 renderer 共用一个 device 是合法的。
+ */
+let activeBackend = null
+
+/** 记录/清空当前后端 (由 Viewport 在挂载/销毁场景时调用) */
+export function setActiveBackend(backend) {
+  activeBackend = backend || null
+}
+
+/** @returns {{renderer: Object, isNodeRenderer: boolean, isWebGPU: boolean, backendName: string}|null} */
+export function getActiveBackend() {
+  return activeBackend
+}
+
+/**
  * 给任意 renderer 套统一输出设置。可重复调用 (幂等)。
  *
  * @param {import('three').WebGLRenderer|import('three/webgpu').WebGPURenderer} renderer

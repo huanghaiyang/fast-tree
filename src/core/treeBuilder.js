@@ -213,14 +213,16 @@ export function buildTree(params, options = {}) {
   // 花朵模板: 平面花卡 (照片级素材) 或 程序化叶形轮廓; 可选十字交叉
   // useShape 时走程序化叶形 (花瓣轮廓 + curl/fold), 否则用 1x3 的平面花卡 (贴照片素材),
   // cardAspect 控制花卡宽高比, curl/fold 给出轻微弯曲, 避免完全平面显得像贴纸。
-  const flowerCardTemplate = () => (FL.useShape
+  const flowerCardTemplate = (curlAdj = 0) => (FL.useShape
     ? buildLeafTemplate({
         shape: FL.shape || 'oval',
-        segments: FL.segments, curl: FL.curl, fold: FL.fold, petiole: FL.petiole,
+        segments: FL.segments,
+        curl: (FL.curl === undefined ? 0.1 : FL.curl) + curlAdj,
+        fold: FL.fold, petiole: FL.petiole,
       })
     : buildLeafCardTemplate({
         aspect: FL.cardAspect || 1, cols: 1, rows: 3,
-        curl: FL.cardCurl === undefined ? 0.1 : FL.cardCurl,
+        curl: (FL.cardCurl === undefined ? 0.1 : FL.cardCurl) + curlAdj,
         fold: FL.cardFold === undefined ? 0.12 : FL.cardFold,
       }))
 
@@ -279,8 +281,8 @@ export function buildTree(params, options = {}) {
    *   'h' 第二片再绕 X 差 90° => 一竖一横 (俯视也有轮廓);
    *   其他值 (双向) 三片 => 最贵但任何角度都饱满。
    */
-  const makeFlowerTemplate = () => {
-    const tpl = flowerCardTemplate()
+  const makeFlowerTemplate = (curlAdj = 0) => {
+    const tpl = flowerCardTemplate(curlAdj)
     const mode = FL.cross || 'none'
     if (mode === 'none') return tpl
     const HALF_PI = Math.PI / 2
@@ -289,39 +291,65 @@ export function buildTree(params, options = {}) {
     return mergeFlowerTemplates([tpl, tpl, tpl], [[0, 0], [0, HALF_PI], [HALF_PI, 0]])          // 双向交叉 (3 片)
   }
   /**
+   * 随机卷曲的"卷曲偏移档位" —— 树叶与花朵共用。
+   *
+   * 用"多套模板 + 逐实例随机抽"而不是逐顶点变形, 原因:
+   *   - 叶片/花朵是**实例化**的 (模板只算一次, 之后按三轴基 + scale 复制到世界坐标),
+   *     要逐片改卷曲就得在每次实例化时重算法线, 上万片叶子的开销远大于多存几个模板;
+   *   - 模板只有几十个顶点, 5 档的额外内存可以忽略, 而三角面数完全不变 (实例数没变)。
+   * 档位 0 / ±0.45 / ±0.8 × (curlRandom × 0.31):
+   *   正的往一边卷, 负的往另一边卷 —— 一片树冠里同时出现"上翘"和"下翻"的叶子,
+   *   就是枯萎/病态的样子 (全部同向只会像统一换了叶形, 不像生病)。
+   * curlRandom = 0 时只生成 1 档 (偏移 0), 几何与旧版逐字节一致。
+   */
+  const CURL_STEPS = [0, 0.45, -0.45, 0.8, -0.8]
+
+  /**
    * 按叶形生成一个叶片模板 (可复用的原型几何)。
    * cardMode 走"照片卡片"路径 (一张平面卡 + 轻微 curl/fold), 否则走"程序化叶形"路径;
    * 两者接口一致 (positions/normals/uvs/index), 下游 pushLeafInstance 不区分来源。
    *
    * @param {string} shape 程序化叶形名 (oval/needle/heart/...), cardMode 下忽略
+   * @param {number} [curlAdj] 叠加到基础 curl 上的随机卷曲偏移 (0 = 原始叶形)
    * @returns {Object} 叶片模板
    */
-  const makeTemplate = (shape) => (L.cardMode
+  const makeTemplate = (shape, curlAdj = 0) => (L.cardMode
     ? buildLeafCardTemplate({
         aspect: L.cardAspect || 1,
         cols: 1,
         rows: 3,
-        curl: L.cardCurl === undefined ? 0.1 : L.cardCurl,
+        curl: (L.cardCurl === undefined ? 0.1 : L.cardCurl) + curlAdj,
         fold: L.cardFold === undefined ? 0.12 : L.cardFold,
       })
     : buildLeafTemplate({
-        shape, segments: L.segments, curl: L.curl, fold: L.fold, petiole: L.petiole,
+        shape, segments: L.segments,
+        curl: (L.curl === undefined ? 0.18 : L.curl) + curlAdj,
+        fold: L.fold, petiole: L.petiole,
       }))
+  // 卷曲档位: 1=关闭 (只有偏移 0), >0 时每档最多附加 ±0.248 (0.8×0.31) 的弓弯
+  const leafCurlSteps = (L.curlRandom || 0) > 0
+    ? CURL_STEPS.map((s) => s * (L.curlRandom * 0.31))
+    : [0]
   const leafTemplate = makeTemplate(L.shape)
   // 叶形混合: shapeMix 里每一项都生成一个模板, 实例化时按权重随机挑
   // 权重换算成"重复次数" (×8 取整): 权重 1 的叶形在候选数组里出现 8 次,
   // 权重 2 出现 16 次 —— 这样下游只需 rng.pick 等概率抽取, 就等价于按权重抽样,
   // 且不需要在每片叶子上再做一次前缀和查询。
+  // 随机卷曲开启时每个叶形再 × 每个卷曲档位各一份 (权重不变, 所以叶形比例仍然正确)。
   const mixList = Array.isArray(L.shapeMix)
     ? L.shapeMix.filter((m) => m && m.shape && (m.weight === undefined || m.weight > 0))
     : []
   const leafTemplates = mixList.length
     ? mixList.flatMap((m) => {
-        const tpl = makeTemplate(m.shape)
         const n = Math.max(1, Math.round((m.weight === undefined ? 1 : m.weight) * 8))
-        return new Array(n).fill(tpl)
+        const out = []
+        for (const adj of leafCurlSteps) {
+          const tpl = makeTemplate(m.shape, adj)
+          for (let i = 0; i < n; i++) out.push(tpl)
+        }
+        return out
       })
-    : [leafTemplate]
+    : leafCurlSteps.map((adj) => makeTemplate(L.shape, adj))
   // 叶片总数上限: 防参数开太大导致内存/构建时间爆炸 (默认 6 万, 由 lod.maxLeaves 覆盖)。
   const maxLeaves = Math.max(0, Math.round((P.lod && P.lod.maxLeaves) || 60000))
   // 随机子流纪律: 每个阶段/每层各自 fork, 改一处不会平移别处的随机序列。
@@ -1970,7 +1998,11 @@ export function buildTree(params, options = {}) {
   let flowerGeometry = null
   let flowerCount = 0
   if (flowerAcc && flowerBranches.length && FL.enabled) {
-    const fTpls = [makeFlowerTemplate()]
+    // 花朵的随机卷曲: 与树叶同一套档位, 逐朵随机抽 (开启时 fTpls 变成 5 个模板)
+    const flowerCurlSteps = (FL.curlRandom || 0) > 0
+      ? CURL_STEPS.map((s) => s * (FL.curlRandom * 0.31))
+      : [0]
+    const fTpls = flowerCurlSteps.map((adj) => makeFlowerTemplate(adj))
     // 整棵树的全部花朵共用一个节点 (与"每枝一个叶簇节点"不同: 花朵通常只需整体显隐)。
     const flowerSlot = addSlot({
       type: 'flowers', level: FL.level || 3, group: 'flowers', name: '花朵',

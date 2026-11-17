@@ -41,6 +41,8 @@
     />
     <SliderRow label="叶片分段" v-model="L.segments" :min="2" :max="12" :step="1" />
     <SliderRow label="纵向弯曲 (curl)" v-model="L.curl" :min="-0.6" :max="0.6" :step="0.01" />
+    <SliderRow label="随机卷曲 (枯萎)" v-model="L.curlRandom" :min="0" :max="1" :step="0.01"
+      hint="逐片随机挑选卷曲幅度与方向 (正卷 + 下翻混在一起), 用来模拟枯萎/病态叶; 0 = 全部同形" />
     <SliderRow label="横向折叠 (fold)" v-model="L.fold" :min="-0.4" :max="0.8" :step="0.01" />
     <SliderRow label="叶柄长度比例" v-model="L.petiole" :min="0" :max="0.4" :step="0.01" />
   </Section>
