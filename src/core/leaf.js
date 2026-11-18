@@ -126,8 +126,16 @@ export function buildLeafCardTemplate(o = {}) {
   // 不夹的话叶片会被拉成一根针或一块砖。
   const aspect = Math.max(0.15, Math.min(3, o.aspect || 1))
   const cols = Math.max(1, Math.round(o.cols || 1))
-  // rows 上限 4: 卡片只需要"能弯"就够了, 再细分纯属浪费顶点 (每棵树几千片叶子)
-  const rows = Math.max(2, Math.min(4, Math.round(o.rows || 3)))
+  // 叶尖卷曲 (bendTip): 只由"随机卷曲"档位传入, 0 = 完全旧的几何。
+  // 为什么单独要一项: curl·sin(πt) 在叶尖处正好回到 0 (两端贴回), 所以只调 curl 时
+  // 叶尖始终"不翘", 加上卡片法线恒为 +Z, 卷了也不改受光 -> 肉眼看只是叶片变窄变薄。
+  // 枯萎/病态的真实形态是**叶尖上卷或下钩**, 于是这里用 t² 权重把位移集中到叶尖。
+  const bendTip = o.bendTip === undefined ? 0 : o.bendTip
+  // rows 上限 4: 卡片只需要"能弯"就够了, 再细分纯属浪费顶点 (每棵树几千片叶子)。
+  // 但叶尖卷曲需要纵向分段才看得出弧线 (3 段折线卷起来像折纸), 所以仅当 bendTip≠0 时加密。
+  const rows = bendTip !== 0
+    ? Math.max(4, Math.min(8, Math.round(o.rows || 3) * 2))
+    : Math.max(2, Math.min(4, Math.round(o.rows || 3)))
   const curl = o.curl === undefined ? 0.1 : o.curl
   const fold = o.fold === undefined ? 0.12 : o.fold
   const halfW = 0.5 * aspect
@@ -144,9 +152,10 @@ export function buildLeafCardTemplate(o = {}) {
       const x = (u - 0.5) * 2 * halfW
       const y = t
       // 轻微弓弯/折叠: 让卡片不是纯平面 (受光更自然)
-      // 两项叠加: curl·sin(πt) 是纵向弓背 (中段凸起, 两端贴回 0);
-      // fold·|u-0.5|·2·halfW 是横向 V 折 (靠边越高, 中间是折痕) —— 乘 halfW 使折角与宽度无关。
-      const z = curl * Math.sin(Math.PI * t) + fold * Math.abs(u - 0.5) * 2 * halfW
+      // 三项叠加: curl·sin(πt) 是纵向弓背 (中段凸起, 两端贴回 0);
+      // fold·|u-0.5|·2·halfW 是横向 V 折 (靠边越高, 中间是折痕) —— 乘 halfW 使折角与宽度无关;
+      // bendTip·t² 是叶尖卷曲 (越靠叶尖越大, 叶柄处为 0), 正负号决定上卷/下钩。
+      const z = curl * Math.sin(Math.PI * t) + fold * Math.abs(u - 0.5) * 2 * halfW + bendTip * t * t
       positions.push(x, y, z)
       // 法线先给常量 +Z, 由调用方按需 computeVertexNormals (推进 acc 时只用原始法线)
       normals.push(0, 0, 1)
@@ -164,6 +173,18 @@ export function buildLeafCardTemplate(o = {}) {
       index.push(a, b, d)
       index.push(a, d, c)
     }
+  }
+  // 叶尖卷曲时必须用曲面法线: 常量 +Z 会让"卷起来的叶尖"和"平铺的叶片"受光完全一样,
+  // 卷曲在画面上就只剩轮廓变化 (这正是第一版"看不出卷曲"的原因)。
+  // 基线 (bendTip=0) 刻意保留常量法线, 保证 curlRandom=0 的几何与旧版逐字节一致。
+  if (bendTip !== 0) {
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+    geo.setIndex(index)
+    geo.computeVertexNormals()
+    const curvedNormals = Array.from(geo.attributes.normal.array)
+    geo.dispose()
+    return { positions, normals: curvedNormals, uvs, index, vertexCount: positions.length / 3 }
   }
   return { positions, normals, uvs, index, vertexCount: positions.length / 3 }
 }
@@ -186,6 +207,9 @@ export function buildLeafTemplate(o = {}) {
   const curl = o.curl === undefined ? 0.18 : o.curl // 纵向弯曲 (单位空间, 会被 size 缩放)
   const fold = o.fold === undefined ? 0.28 : o.fold // 横向 V 形折叠
   const petiole = o.petiole === undefined ? 0.0 : o.petiole // 叶柄长度比例
+  // 叶尖卷曲 (随机卷曲档位用): 权重 t² 把位移堆到叶尖, 0 = 旧几何。
+  // 与卡片路径同义, 否则程序化叶形"只有中段弓背", 凋萎感出不来。
+  const bendTip = o.bendTip === undefined ? 0 : o.bendTip
 
   // 这里只借用 BufferGeometry 来算顶点法线 (computeVertexNormals 对条带也适用),
   // 算完立刻 dispose, 真正的几何数据仍由本函数返回的裸数组承载。
@@ -206,7 +230,7 @@ export function buildLeafTemplate(o = {}) {
     // curl = 纵向弓弯, fold = 横向 V 形折叠。
     // 关键: 折叠抬升量按半宽等比缩放 -> 无论叶片宽窄, 折角恒定,
     // 细长针叶不会被"折"成侧立的刀片 (那样法线会背向太阳而发黑)。
-    const midZ = curl * Math.sin(Math.PI * inBlade)
+    const midZ = curl * Math.sin(Math.PI * inBlade) + bendTip * inBlade * inBlade
     const edgeZ = midZ + fold * hw
     // left
     positions.push(-hw, y, edgeZ)

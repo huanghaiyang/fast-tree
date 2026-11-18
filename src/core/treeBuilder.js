@@ -217,13 +217,15 @@ export function buildTree(params, options = {}) {
     ? buildLeafTemplate({
         shape: FL.shape || 'oval',
         segments: FL.segments,
-        curl: (FL.curl === undefined ? 0.1 : FL.curl) + curlAdj,
+        curl: (FL.curl === undefined ? 0.1 : FL.curl) + curlAdj * CURL_BOW,
         fold: FL.fold, petiole: FL.petiole,
+        bendTip: curlAdj,
       })
     : buildLeafCardTemplate({
         aspect: FL.cardAspect || 1, cols: 1, rows: 3,
-        curl: (FL.cardCurl === undefined ? 0.1 : FL.cardCurl) + curlAdj,
+        curl: (FL.cardCurl === undefined ? 0.1 : FL.cardCurl) + curlAdj * CURL_BOW,
         fold: FL.cardFold === undefined ? 0.12 : FL.cardFold,
+        bendTip: curlAdj,
       }))
 
   /**
@@ -297,12 +299,22 @@ export function buildTree(params, options = {}) {
    *   - 叶片/花朵是**实例化**的 (模板只算一次, 之后按三轴基 + scale 复制到世界坐标),
    *     要逐片改卷曲就得在每次实例化时重算法线, 上万片叶子的开销远大于多存几个模板;
    *   - 模板只有几十个顶点, 5 档的额外内存可以忽略, 而三角面数完全不变 (实例数没变)。
-   * 档位 0 / ±0.45 / ±0.8 × (curlRandom × 0.31):
+   * 档位 0 / ±0.45 / ±0.8 × (curlRandom × CURL_BEND):
    *   正的往一边卷, 负的往另一边卷 —— 一片树冠里同时出现"上翘"和"下翻"的叶子,
    *   就是枯萎/病态的样子 (全部同向只会像统一换了叶形, 不像生病)。
    * curlRandom = 0 时只生成 1 档 (偏移 0), 几何与旧版逐字节一致。
+   *
+   * 位移为什么主要给"叶尖"(bendTip)而不是整体 curl:
+   *   第一版只把偏移叠在 curl 上, 而 curl·sin(πt) 在叶尖正好回到 0, 叶尖始终不翘;
+   *   再加上卡片模板的法线恒为 +Z, 卷了也不改受光 —— 结果整棵树看起来只是"叶子变薄",
+   *   用户直接反馈"没有生效"。所以档位改为叶尖主导 (t² 权重) + 曲面法线,
+   *   整体弓弯只保留一小份 (CURL_BOW), 让叶片既有弧又有钩。
    */
   const CURL_STEPS = [0, 0.45, -0.45, 0.8, -0.8]
+  // 叶尖卷曲幅度: curlRandom=1 时最大档 ±0.8×0.55 = ±0.44 个叶长 (叶尖翘起/下钩到 44% 叶长)
+  const CURL_BEND = 0.55
+  // 同时叠加的整体弓弯占比 (相对 curlAdj): 0.25 → 最大 ±0.11, 只负责"叶片有弧"
+  const CURL_BOW = 0.25
 
   /**
    * 按叶形生成一个叶片模板 (可复用的原型几何)。
@@ -318,17 +330,19 @@ export function buildTree(params, options = {}) {
         aspect: L.cardAspect || 1,
         cols: 1,
         rows: 3,
-        curl: (L.cardCurl === undefined ? 0.1 : L.cardCurl) + curlAdj,
+        curl: (L.cardCurl === undefined ? 0.1 : L.cardCurl) + curlAdj * CURL_BOW,
         fold: L.cardFold === undefined ? 0.12 : L.cardFold,
+        bendTip: curlAdj,
       })
     : buildLeafTemplate({
         shape, segments: L.segments,
-        curl: (L.curl === undefined ? 0.18 : L.curl) + curlAdj,
+        curl: (L.curl === undefined ? 0.18 : L.curl) + curlAdj * CURL_BOW,
         fold: L.fold, petiole: L.petiole,
+        bendTip: curlAdj,
       }))
-  // 卷曲档位: 1=关闭 (只有偏移 0), >0 时每档最多附加 ±0.248 (0.8×0.31) 的弓弯
+  // 卷曲档位: 1=关闭 (只有偏移 0), >0 时每档最多附加 ±0.44 (0.8×0.55) 的叶尖卷曲
   const leafCurlSteps = (L.curlRandom || 0) > 0
-    ? CURL_STEPS.map((s) => s * (L.curlRandom * 0.31))
+    ? CURL_STEPS.map((s) => s * (L.curlRandom * CURL_BEND))
     : [0]
   const leafTemplate = makeTemplate(L.shape)
   // 叶形混合: shapeMix 里每一项都生成一个模板, 实例化时按权重随机挑
@@ -2000,7 +2014,7 @@ export function buildTree(params, options = {}) {
   if (flowerAcc && flowerBranches.length && FL.enabled) {
     // 花朵的随机卷曲: 与树叶同一套档位, 逐朵随机抽 (开启时 fTpls 变成 5 个模板)
     const flowerCurlSteps = (FL.curlRandom || 0) > 0
-      ? CURL_STEPS.map((s) => s * (FL.curlRandom * 0.31))
+      ? CURL_STEPS.map((s) => s * (FL.curlRandom * CURL_BEND))
       : [0]
     const fTpls = flowerCurlSteps.map((adj) => makeFlowerTemplate(adj))
     // 整棵树的全部花朵共用一个节点 (与"每枝一个叶簇节点"不同: 花朵通常只需整体显隐)。
