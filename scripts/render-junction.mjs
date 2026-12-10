@@ -96,7 +96,7 @@ const params = normalizeParams(
   preset === 'default' ? defaultParams() : applyPreset(defaultParams(), preset, 'mature', 'summer'),
 )
 params.randomSeed = seed
-params.bark = { ...(params.bark || {}), pipeline: 'skin' }
+params.bark = { ...(params.bark || {}), pipeline: arg('pipeline', 'skin') }
 // 特写不需要叶片遮挡
 params.leaves = { ...(params.leaves || {}), enabled: false }
 params.fruit = { ...(params.fruit || {}), enabled: false }

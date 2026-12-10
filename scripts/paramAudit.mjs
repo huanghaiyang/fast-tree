@@ -372,7 +372,7 @@ const SPECIAL_PERTURB = {
   'leaves.shapeMix': [[{ shape: 'oak', weight: 2 }, { shape: 'needle', weight: 1 }]],
   'trunk.knots': [9],              // 0/1 附近不明显
   'roots.count': [11],
-  'bark.pipeline': ['skin'],
+  'bark.pipeline': ['speedtree'],  // 默认已是 'skin'; 扰动值取另一条管线才看得出几何变化
   'forces.items': [FORCE_PROBE],   // 空数组扰动无效, 直接塞一个探针力场
   'attachments.items': [ATTACHMENT_PROBE], // 同上: 手工挂件列表默认空
   'oldTree.deadChance': [1],       // 概率型开关: 0.6 在探针小树上不保证真的断
