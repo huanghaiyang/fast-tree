@@ -1998,7 +1998,7 @@ console.log('\n[32] 分叉开口对中与根部圆度')
   //   ① 每处的倒角中间环数 = 4 (少于 2 圈就不构成圆角剖面)
   //   ② 可见侧相邻圈法线跳变 < 60° (再大侧光下会看到折带; 埋在父枝里的内侧必然转 180°, 不计)
   //   ③ 倒角偏离弦线比例 max < 0.6 (再大相邻子午线会自交)
-  check('分叉倒角圈数 = 4', skin.stats.filletLoops === 4, String(skin.stats.filletLoops))
+  check('分叉倒角圈数 = 6', skin.stats.filletLoops === 6, String(skin.stats.filletLoops))
   check(`分叉可见侧法线跳变 < 60° (实测 ${skin.stats.junctionVisibleJumpDeg.toFixed(1)}°)`,
     skin.stats.junctionVisibleJumpDeg < 60, skin.stats.junctionVisibleJumpDeg.toFixed(1))
   const sag = skin.stats.junctionSag
@@ -2662,3 +2662,4 @@ if (fail) {
   process.exit(1)
 }
 console.log('全部自检通过 ✅\n')
+

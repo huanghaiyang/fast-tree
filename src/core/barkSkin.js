@@ -61,7 +61,7 @@ const TAU = Math.PI * 2
  * 桥接面 +28% (3 圈是 +45% 基线, 4 圈是 +87%)。2026-12 从 3 圈提到 4 圈: 洞口拐角处
  * 的折痕在 4 圈下明显变淡, 视觉收益大于面数代价, 再往上 (5 圈) 边际收益就接近 0 了。
  */
-const FILLET_LOOPS = 4
+const FILLET_LOOPS = 6
 
 /**
  * 平滑阶跃 3u²-2u³: 0→1 且两端导数为 0。
@@ -758,15 +758,16 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
   const uvPlan = []
   const tPlan = []
   const axis = childAxis.clone().normalize()
-  // ---- 顶出约束 (2026-12 修"凹陷") ----
+  // ---- 防下沉约束 (2026-12 修"凹陷") ----
   // 实测: 带顶点在 t∈[0.2,0.4) 有 61% 落在父枝实体**里面** (最深 0.15 m), t∈[0.4,0.7) 44%。
   // 父枝这一段的壳已经被挖掉了 (洞口), 所以这些点是直接暴露在视线里的 —— 从洞口望进去
-  // 就是一圈下沉的槽, 也就是用户看到的"分叉凹陷"。成因: 倒角带的终点是子枝根环, 而子枝
-  // 根环的**内侧一半本来就在父枝体内** (管子必须穿过树干), 贝塞尔曲线于是整段往里钻。
-  // 修法: 只对**可见侧**子午线 (facing) 沿父枝径向把点推到表面之外 (gap ≥ 0), 再叠一个峰值
-  // 在 t≈0.35 的外鼓 —— 树叉基部本来就该有斜向膨大, 这个鼓包同时把子枝根环与洞口之间的
-  // 下切遮住。鼓度按子枝半径取并设上限, 避免大枝上鼓成球。
-  const bumpAmp = Math.min(0.18 * rChild, 0.045)
+  // 就是一圈下沉的槽, 也就是"分叉凹陷"。成因: 倒角带的终点是子枝根环, 而子枝根环的
+  // **内侧一半本来就在父枝体内** (管子必须穿过树干), 圆弧于是整段往里钻。
+  // 修法只做**下限**: 可见侧 (facing) 的带顶点沿父枝径向推回到"洞口表面"之外,
+  // 下限取 rim 顶点自己的 gap, 圆弧形状本身完全不动。
+  // 曾经额外叠过一个"外鼓包"(峰值 t≈0.35, 幅度 0.18·r) 想让基部更饱满 —— 实测会把
+  // 圆弧压成一块平台/搁板 (弧高被填平), 近景反而更假, 已删除。要饱满应该回调
+  // halfPhys / FILLET_LOOPS / k, 不要动圆弧本身。
   const radialQuery = (x, y, z) => {
     let bd = Infinity, bR = 0, bqx = 0, bqy = 0, bqz = 0
     for (let i = 0; i + 1 < parentSegs.length; i++) {
@@ -916,7 +917,7 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
     }
     // 控制点距离: 0.36 是圆弧的贝塞尔近似系数 (90° 圆弧的理论值 ≈ 0.5523;
     // 取小一点让曲线更贴内圆角, 不会鼓成平台, 也降低相邻子午线互相穿插的概率)。
-    const k = 0.36 * chord
+    const k = 0.5523 * chord
     const p1x = a.pos[0] + t0x * k
     const p1y = a.pos[1] + t0y * k
     const p1z = a.pos[2] + t0z * k
@@ -957,8 +958,8 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
         py = ly + (py0 - ly) * am
         pz = lz + (pz0 - lz) * am
       }
-      // 质量指标 ③ (先算, 必须在顶出之前): 偏离弦线的量 (归一化)。倒角是"圆角"而不是
-      // "直切", 这个值应该落在 0.1~0.5 之间。顶出会改动位置, 用它算会得到无意义的大数。
+      // 质量指标 ③ (先算, 必须在防下沉之前): 偏离弦线的量 (归一化)。倒角是"圆角"而不是
+      // "直切", 这个值应该落在 0.1~0.5 之间。防下沉会改动位置, 用它算会得到无意义的大数。
       const sag = (() => {
         const rx2 = px - a.pos[0]
         const ry2 = py - a.pos[1]
@@ -967,20 +968,19 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
         return Math.hypot(rx2 - chx * along, ry2 - chy * along, rz2 - chz * along) / chord
       })()
       if (sag > maxSag) maxSag = sag
-      // ---- 顶出父枝表面 (见函数顶部"顶出约束"注释) ----
+      // ---- 防下沉: 把可见侧的带顶点推回洞口表面之外 (见函数顶部注释) ----
       // 只在可见侧做: 背面的子午线本来就该埋进父枝实体 (那里是实心的), 推出去会和
       // 子枝侧壁、父枝背面打架。
       // 基准取 **rim 自己的 gap** 而不是 0: 父枝截面有 squash/顶点噪声, 环顶点并不在
       // "frame.radius 的理想圆柱"上 (实测洞口一圈比理想面低 6~7cm)。按 0 推会在洞口
-      // 边缘顶出一道台阶; 按 rim 的 gap 推, 带子才和洞口齐平再顺着鼓包抬起来。
+      // 边缘顶出一道台阶; 按 rim 的 gap 推, 带子正好和洞口齐平。
       if (canPush && facing) {
-        const bump = bumpAmp * Math.sin(Math.PI * Math.min(1, Math.pow(t, 1.6) / 0.92))
         // 迭代 3 次: 沿径向推出去之后, 最近的轴线点会换一段 (锥形/弯曲的父枝尤其明显),
         // 单次修正常常"推了个寂寞" —— 实测单次只能把内凹比例从 61% 压到 34%,
         // 迭代后才会真正落到表面之外。
         for (let it2 = 0; it2 < 3; it2++) {
           const q = radialQuery(px, py, pz)
-          const want = (q.gap > rimGap ? q.gap : rimGap) + bump
+          const want = q.gap > rimGap ? q.gap : rimGap
           if (want <= q.gap + 1e-5) break
           const ox = px - q.qx
           const oy = py - q.qy
@@ -1369,7 +1369,7 @@ function buildSkinFrames(branch, branchList) {
     // 本来就该埋在父枝实体里。所以这里把洞口半高压到 2.5×子枝半径 (约 1.1 倍直径),
     // 多出来的交线交给倒角面自身去贴 —— 宁可有一道浅棱, 也不要折叠。
     const rChild0 = child.frames[0].radius
-    const halfPhys = Math.max(1.2 * rChild0, Math.min(g.halfA * 1.15, 2.5 * rChild0))
+    const halfPhys = Math.max(1.2 * rChild0, Math.min(g.halfA * 1.15, 2.2 * rChild0))
     const epsT = Math.min(0.3, Math.max(0.0015, halfPhys / total))
     // 有父枝的分支, 基部 t=0 附近已经被"基部桥接"占用, 加密带整体向内让一点 (0.002),
     // 避免与父枝给它开的窗口抢同一圈环。
@@ -1988,6 +1988,12 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
+
+
+
+
 
 
 
