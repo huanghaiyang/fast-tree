@@ -767,6 +767,10 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
   const e2 = new THREE.Vector3().crossVectors(nAvg, e1).normalize()
   const childAng = loopAngles2D(acc, child, childC, e1, e2)
   const rimAng = loopAngles2D(acc, rim, rimC, e1, e2)
+  let monoUc = null
+  // 第一遍: 把 count 条子午线在 rim 上的落点先采出来。只有先知道"相邻两条子午线
+  // 之间到底离多远", 第二遍才能判断哪些落点挤在洞口拐角里。
+  const rimSamples = []
   for (let i = 0; i < count; i++) {
     const uArc = i / count
     // rim 侧的采样参数: **弧长 + 方位角各半**。
@@ -779,7 +783,33 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
     const uAng = angleToParam(rimAng, rimAng[0] + uArc * TAU)
     const u = uAng === null ? uArc : (uArc + uAng) * 0.5
     const a = sampleLoopVertex(acc, rim, u)
-    if (!a) continue
+    if (a) rimSamples.push(a)
+  }
+  // 每条子午线的倒角幅度。
+  // 洞口是"圆角矩形", 拐角用极短的弧长转掉近 90°: 那里相邻子午线几乎重合,
+  // 每条子午线却仍按整幅度鼓一个四分之一圆 —— 一圈圆心几乎同点的圆弧互相穿插,
+  // 就是翻折叠在一起的那一小簇三角形 (平直着色下像揉皱的纸团, 侧光下读作"内凹+硬折")。
+  // 规则: 间距远小于平均间距的子午线不给幅度 (倒角退化成直弦, 只把角削平),
+  // 长边上给满幅度。这样拐角处不再有互相穿插的面, 长边上的圆角一点不减。
+  const nRim = Math.max(1, rimSamples.length)
+  const steps = new Array(nRim).fill(0)
+  let rimPerim = 0
+  for (let i = 0; i < nRim; i++) {
+    const pa = rimSamples[i].pos
+    const pb = rimSamples[(i + 1) % nRim].pos
+    const s = Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2])
+    steps[(i + 1) % nRim] = s
+    rimPerim += s
+  }
+  const meanStep = rimPerim / nRim
+  const amp = new Array(nRim).fill(1)
+  for (let i = 0; i < nRim; i++) {
+    const ratio = steps[i] / Math.max(1e-6, meanStep)
+    amp[i] = clamp01(0.05 + 0.95 * Math.sqrt(Math.min(1, ratio)))
+  }
+  for (let i = 0; i < nRim; i++) {
+    const a = rimSamples[i]
+    const am = amp[i]
     // 当前 rim 点的方位角 -> 子环上同方位的参数; 查不到时退回弧长比例 (不会留洞)
     const rx = a.pos[0] - rimC.x
     const ry = a.pos[1] - rimC.y
@@ -788,8 +818,19 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
       rx * e2.x + ry * e2.y + rz * e2.z,
       rx * e1.x + ry * e1.y + rz * e1.z,
     )
-    const uc = angleToParam(childAng, ang)
-    const c = sampleLoopVertex(acc, child, uc === null ? u : uc)
+    const uc0 = angleToParam(childAng, ang)
+    // 子环参数必须随 rim 单调推进。angleToParam 是按角度查的, 洞口"圆角矩形"上
+    // 有两条长边方位角几乎相同, 查表会在个别子午线上**倒退** (uc 突然跳回上一段),
+    // 那条子午线的弦就横穿子枝内部 —— 倒角带在那里陷进去一个小坑, 侧光下就是
+    // 洞口一端那块"内凹 + 一道折痕"。这里做单调展开: 只允许 uc 向前走,
+    // 回退时补 +1 圈 (mod 1 采样), 曲线仍连续, 但不会再倒着扎回子枝里。
+    let ucRaw = uc0 === null ? u : uc0
+    if (monoUc !== null) {
+      while (ucRaw < monoUc - 1e-6) ucRaw += 1
+    }
+    monoUc = ucRaw
+    const uc = ucRaw - Math.floor(ucRaw)
+    const c = sampleLoopVertex(acc, child, uc)
     if (!c) continue
     const dx = c.pos[0] - a.pos[0]
     const dy = c.pos[1] - a.pos[1]
@@ -853,9 +894,22 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
       const b1 = 3 * it * it * t
       const b2 = 3 * it * t * t
       const b3 = t * t * t
-      const px = b0 * a.pos[0] + b1 * p1x + b2 * p2x + b3 * c.pos[0]
-      const py = b0 * a.pos[1] + b1 * p1y + b2 * p2y + b3 * c.pos[1]
-      const pz = b0 * a.pos[2] + b1 * p1z + b2 * p2z + b3 * c.pos[2]
+      const px0 = b0 * a.pos[0] + b1 * p1x + b2 * p2x + b3 * c.pos[0]
+      const py0 = b0 * a.pos[1] + b1 * p1y + b2 * p2y + b3 * c.pos[1]
+      const pz0 = b0 * a.pos[2] + b1 * p1z + b2 * p2z + b3 * c.pos[2]
+      // 幅度调制: 把曲线朝着"直弦"方向收 (am=1 原样, am 越小越接近直弦)。
+      // 只在拐角附近生效, 长边上 am≈1, 圆角形状不变。
+      let px = px0
+      let py = py0
+      let pz = pz0
+      if (am < 1) {
+        const lx = a.pos[0] + dx * t
+        const ly = a.pos[1] + dy * t
+        const lz = a.pos[2] + dz * t
+        px = lx + (px0 - lx) * am
+        py = ly + (py0 - ly) * am
+        pz = lz + (pz0 - lz) * am
+      }
       // 法线插值参数: 与位置同用等分 t (不再叠 smoothstep)。
       // smoothstep 会把中间两步挤到一起, 等于把转角集中到两处; 等分才是转角均匀。
       const s = t
@@ -1205,7 +1259,16 @@ function buildSkinFrames(branch, branchList) {
     // 把物理半宽折成 t 方向的长度; 0.0015 是 t 上的最小可分辨量,
     // 防止总弧长很大时 epsT 小到浮点无法与相邻帧区分。0.3 上限避免单根枝把父枝环
     // 全部加密 (斜插的细枝上 halfA 会随 1/cosβ 变大)。
-    const epsT = Math.min(0.3, Math.max(0.0015, (g.halfA * 1.15) / total))
+    // 洞口半高 (物理长度): 交线椭圆沿父枝轴向的半宽, 但**上限按子枝半径收**。
+    // 为什么 (2026-12, 修"斜插细枝衔接处那一团皱面"): 细枝以 40°~60° 斜插时,
+    // 交线椭圆被拉得很长 (实测 r=0.168 的枝开出 0.76m 高的洞 = 4.5×半径),
+    // 洞是"长条矩形", 子环是个小圆 —— 从长条矩形缝到小圆, 倒角带必然折叠,
+    // 折出来的就是那团皱面。视觉上真实的细枝只有一段短领口, 交线长出来的部分
+    // 本来就该埋在父枝实体里。所以这里把洞口半高压到 2.5×子枝半径 (约 1.1 倍直径),
+    // 多出来的交线交给倒角面自身去贴 —— 宁可有一道浅棱, 也不要折叠。
+    const rChild0 = child.frames[0].radius
+    const halfPhys = Math.max(1.2 * rChild0, Math.min(g.halfA * 1.15, 2.5 * rChild0))
+    const epsT = Math.min(0.3, Math.max(0.0015, halfPhys / total))
     // 有父枝的分支, 基部 t=0 附近已经被"基部桥接"占用, 加密带整体向内让一点 (0.002),
     // 避免与父枝给它开的窗口抢同一圈环。
     const loFloor = isChildOfSomething ? 0.002 : 0
@@ -1803,3 +1866,4 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+

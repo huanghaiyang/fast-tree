@@ -204,6 +204,7 @@ const hemi = (n) => 0.5 + 0.5 * n.y
 // 只渲染接合点附近, 省时间也避免远处枝叶糊满画面
 const nearLimit = flag('whole') ? 1e9 : sceneSize * 6
 const useNotch = flag('wire')
+const cull = !flag('nocull')
 
 function shade(n, p) {
   const ndl = Math.max(0, dot(n, lightKey))
@@ -217,10 +218,15 @@ function shade(n, p) {
 }
 
 let drawn = 0
+// 只看蒙皮几何: barkGeometry 里除了蒙皮还合并了叶片/果实等附加几何,
+// 那些三角会被这套"只有树皮着色"的管线画成一团团亮面, 在分叉特写里
+// 极易被误判成"衔接处内凹/皱面"。默认只画蒙皮部分 (--allgeo 关掉)。
+const skinVerts = flag('allgeo') ? Infinity : (r.stats?.skin?.vertices ?? Infinity)
 for (let t = 0; t < triCount; t++) {
   const i0 = idx ? idx[t * 3] : t * 3
   const i1 = idx ? idx[t * 3 + 1] : t * 3 + 1
   const i2 = idx ? idx[t * 3 + 2] : t * 3 + 2
+  if (i0 >= skinVerts || i1 >= skinVerts || i2 >= skinVerts) continue
   const p0 = v3(pos[i0 * 3], pos[i0 * 3 + 1], pos[i0 * 3 + 2])
   const p1 = v3(pos[i1 * 3], pos[i1 * 3 + 1], pos[i1 * 3 + 2])
   const p2 = v3(pos[i2 * 3], pos[i2 * 3 + 1], pos[i2 * 3 + 2])
@@ -237,6 +243,9 @@ for (let t = 0; t < triCount; t++) {
 
   const area = (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
   if (Math.abs(area) < 1e-9) continue
+  // 背面剔除 (默认开, --nocull 关): three.js 材质默认 FrontSide, 双面渲染会把
+  // "从洞口看进去的倒角带内壁"画成一块亮面, 看起来像凹陷/破洞 —— 那是渲染器假象, 不是几何缺陷。
+  if (cull && area > 0) continue
   const inv = 1 / area
 
   let minX = Math.max(0, Math.floor(Math.min(s0.x, s1.x, s2.x)))
