@@ -785,27 +785,35 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
     const a = sampleLoopVertex(acc, rim, u)
     if (a) rimSamples.push(a)
   }
-  // 每条子午线的倒角幅度。
-  // 洞口是"圆角矩形", 拐角用极短的弧长转掉近 90°: 那里相邻子午线几乎重合,
-  // 每条子午线却仍按整幅度鼓一个四分之一圆 —— 一圈圆心几乎同点的圆弧互相穿插,
-  // 就是翻折叠在一起的那一小簇三角形 (平直着色下像揉皱的纸团, 侧光下读作"内凹+硬折")。
-  // 规则: 间距远小于平均间距的子午线不给幅度 (倒角退化成直弦, 只把角削平),
-  // 长边上给满幅度。这样拐角处不再有互相穿插的面, 长边上的圆角一点不减。
+  // 每条子午线的倒角幅度: 按 rim 的**转角**判定"是不是洞口的角"。
+  // 长边 (洞口两条长直边) 转角 ≈ 0 -> 满幅度, 圆角完整; 洞口两端各有一个 ~90° 的角
+  // -> 幅度压到很小, 倒角在那里退化成贴着父枝表面的直弦。
+  // 为什么不用"子午线间距" (上一版判据): 洞口端墙上相邻两条子午线隔得最远, 那个判据
+  // 会给出满幅度, 端墙外的倒角就鼓成一块三角帆 —— 正是近景里那道沿洞口的硬折。
   const nRim = Math.max(1, rimSamples.length)
-  const steps = new Array(nRim).fill(0)
-  let rimPerim = 0
+  const turn = new Array(nRim).fill(0)
   for (let i = 0; i < nRim; i++) {
-    const pa = rimSamples[i].pos
-    const pb = rimSamples[(i + 1) % nRim].pos
-    const s = Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2])
-    steps[(i + 1) % nRim] = s
-    rimPerim += s
+    const p0 = rimSamples[(i - 1 + nRim) % nRim].pos
+    const p1 = rimSamples[i].pos
+    const p2 = rimSamples[(i + 1) % nRim].pos
+    const ux = p1[0] - p0[0]
+    const uy = p1[1] - p0[1]
+    const uz = p1[2] - p0[2]
+    const vx = p2[0] - p1[0]
+    const vy = p2[1] - p1[1]
+    const vz = p2[2] - p1[2]
+    const lu = Math.hypot(ux, uy, uz)
+    const lv = Math.hypot(vx, vy, vz)
+    if (lu < 1e-9 || lv < 1e-9) { turn[i] = 0; continue }
+    const cs = (ux * vx + uy * vy + uz * vz) / (lu * lv)
+    turn[i] = Math.acos(Math.min(1, Math.max(-1, cs))) * 180 / Math.PI
   }
-  const meanStep = rimPerim / nRim
+  // 幅度 = 1 - 转角/55°, 再对相邻三条做一次平均: 幅度沿环突变会把倒角带撕出折线。
+  // 下限 0.18 而不是 0: 归零会让角上的倒角带塌成零宽度 (退化三角形)。
   const amp = new Array(nRim).fill(1)
   for (let i = 0; i < nRim; i++) {
-    const ratio = steps[i] / Math.max(1e-6, meanStep)
-    amp[i] = clamp01(0.05 + 0.95 * Math.sqrt(Math.min(1, ratio)))
+    const t3 = (turn[(i - 1 + nRim) % nRim] + turn[i] + turn[(i + 1) % nRim]) / 3
+    amp[i] = Math.max(0.18, clamp01(1 - t3 / 55))
   }
   for (let i = 0; i < nRim; i++) {
     const a = rimSamples[i]
