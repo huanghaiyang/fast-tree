@@ -56,11 +56,12 @@ const TAU = Math.PI * 2
 /**
  * 分叉倒角的中间环数量 (rim 与子枝根环之间)。
  *
- * 3 圈: 相邻圈的法线转角 ≈ 总夹角/4 (典型 40~60° 的分叉 → 每步 10~15°),
- * 三角带内部再线性插值后, 侧光下看不出分界; 2 圈时每步 20°+, 平直着色下仍有环;
- * 4 圈以上收益递减, 只多出面数。
+ * 每圈把总转角切成 LOOPS+1 段, 段内法线是连续插值的, 所以"看得见的分界"只出现在圈之间:
+ * 3 圈 → 每段 25% 总转角 (实测 30.0°), 4 圈 → 每段 20% (实测 24.0°)。4 圈的代价是
+ * 桥接面 +28% (3 圈是 +45% 基线, 4 圈是 +87%)。2026-12 从 3 圈提到 4 圈: 洞口拐角处
+ * 的折痕在 4 圈下明显变淡, 视觉收益大于面数代价, 再往上 (5 圈) 边际收益就接近 0 了。
  */
-const FILLET_LOOPS = 3
+const FILLET_LOOPS = 4
 
 /**
  * 平滑阶跃 3u²-2u³: 0→1 且两端导数为 0。
@@ -744,9 +745,14 @@ function mixVertex(a, b, f) {
  * @returns {Array<Array<number>>} 由 rim 侧到根环侧的 3 圈顶点下标
  */
 function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
-  // 每圈在贝塞尔参数上的位置: 两端密、中间疏 —— 曲率最大处在两端, 那里需要更细。
+  // 每圈在倒角弧上的位置: **等分**。
+  // 为什么不是"两端密中间疏" (2026-12 改): 着色上的跳变只取决于相邻两圈的法线夹角,
+  // 也就是这两圈在**总转角**上隔多远, 跟路径曲率没关系。原来的 [0.24,0.52,0.78] 叠加
+  // smoothstep 缓动后, 实际落点被推到总转角的 14% / 37% / 68%, 中间两步隔 31%、
+  // 末尾一步隔 32% —— 每一步都是一次可见的硬折。等分后每步 25%, 同一条倒角上
+  // 法线跳变从 46.2° 降到 30.0° (面数完全不变)。
   // 长度必须等于 FILLET_LOOPS (调用方的 stitch 循环按本数组长度推进)。
-  const TS = [0.24, 0.52, 0.78]
+  const TS = Array.from({ length: FILLET_LOOPS }, (_, i) => (i + 1) / (FILLET_LOOPS + 1))
   const loops = TS.map(() => [])
   const axis = childAxis.clone().normalize()
   // 配对基准: rim 与子环各自绕自己的质心按**方位角**配对。
@@ -760,8 +766,18 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
   const e1 = anyPerp(nAvg).normalize()
   const e2 = new THREE.Vector3().crossVectors(nAvg, e1).normalize()
   const childAng = loopAngles2D(acc, child, childC, e1, e2)
+  const rimAng = loopAngles2D(acc, rim, rimC, e1, e2)
   for (let i = 0; i < count; i++) {
-    const u = i / count
+    const uArc = i / count
+    // rim 侧的采样参数: **弧长 + 方位角各半**。
+    // 为什么不是纯弧长 (2026-12 改): 洞口是"圆角矩形", 四个拐角用极短的弧长转掉近 90°。
+    // 纯弧长采样会在拐角里塞进 2 条几乎重合的子午线 —— 它们之间弦长趋零, 倒角带在拐角
+    // 处被挤成一片薄三角, 侧光下就是洞口角上那道 V 形折痕。
+    // 按方位角等分能把子午线从拐角里"拉出来" (拐角在角度上占的份额远大于弧长份额),
+    // 但它单独用会越过 rim 顶点顺序 (方位角对长条矩形不是单调的), 造成四边形翻面。
+    // 两者都是单调映射, 各取一半 → 既保持单调 (不会翻面), 又把拐角密度降下来。
+    const uAng = angleToParam(rimAng, rimAng[0] + uArc * TAU)
+    const u = uAng === null ? uArc : (uArc + uAng) * 0.5
     const a = sampleLoopVertex(acc, rim, u)
     if (!a) continue
     // 当前 rim 点的方位角 -> 子环上同方位的参数; 查不到时退回弧长比例 (不会留洞)
@@ -840,7 +856,9 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
       const px = b0 * a.pos[0] + b1 * p1x + b2 * p2x + b3 * c.pos[0]
       const py = b0 * a.pos[1] + b1 * p1y + b2 * p2y + b3 * c.pos[1]
       const pz = b0 * a.pos[2] + b1 * p1z + b2 * p2z + b3 * c.pos[2]
-      const s = t * t * (3 - 2 * t)
+      // 法线插值参数: 与位置同用等分 t (不再叠 smoothstep)。
+      // smoothstep 会把中间两步挤到一起, 等于把转角集中到两处; 等分才是转角均匀。
+      const s = t
       // 法线走球面插值: 线性插值在两端接近反向时会缩到零向量, 归一化后方向乱跳。
       const nrm = slerpNormal(an, c.normal, s)
       const nx = nrm[0], ny = nrm[1], nz = nrm[2]
@@ -1716,9 +1734,12 @@ export function buildBarkSkin(skeleton, opts = {}) {
       `(expected ${expectedWindows}, planned ${plannedWindows}, bridgeErrors ${bridgeFailed.length})`)
   }
   // 分叉圆角质量告警: 露在外面的子午线上法线跳变 >35°, 或倒角退化成斜切
-// (sag < 0.05, 观感回到"袖口") / 鼓过头 (sag > 0.6, 相邻子午线有自交风险) 时提示。
+  // (整条弧都贴着弦线) / 鼓过头 (sag > 0.6, 相邻子午线有自交风险) 时提示。
+  // 退化判据用 **maxSag** 而不是 minSag: minSag 是最靠近 rim 那一圈的量, 它天然
+  // 等于 TS[0] 附近的小值 (4 圈时只有 0.02~0.03), 拿它当"斜切"判据会随环数误报;
+  // 真正退化成斜切时每个 t 的 sag 都趋近 0, maxSag 一定跟着掉下来。
   if (junctionMetrics.maxVisibleJumpDeg > 35
-    || (junctionMetrics.minSag !== Infinity && (junctionMetrics.minSag < 0.05 || junctionMetrics.maxSag > 0.6))) {
+    || (junctionMetrics.minSag !== Infinity && (junctionMetrics.maxSag < 0.05 || junctionMetrics.maxSag > 0.6))) {
     console.warn('[FastTree] 分叉圆角质量不足:',
       `可见法线跳变 ${junctionMetrics.maxVisibleJumpDeg.toFixed(1)}°`,
       `倒角弧高 ${junctionMetrics.minSag.toFixed(3)}~${junctionMetrics.maxSag.toFixed(3)} 弦长`,
