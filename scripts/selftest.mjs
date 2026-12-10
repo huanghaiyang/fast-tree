@@ -2003,6 +2003,11 @@ console.log('\n[32] 分叉开口对中与根部圆度')
     skin.stats.junctionVisibleJumpDeg < 60, skin.stats.junctionVisibleJumpDeg.toFixed(1))
   const sag = skin.stats.junctionSag
   check(`分叉倒角弧高 < 0.6 弦长 (实测 ${sag.max.toFixed(2)})`, sag.max > 0 && sag.max < 0.6, sag.max.toFixed(3))
+  // ④ 凹陷守门: 倒角带可见侧不允许低于洞口表面 (低于 = 从洞口望进去是一个坑)。
+  //    修复前实测最深 0.15 m、61% 顶点在父枝实体里; 现在顶出约束保证 ≈ 0。
+  const dip = skin.stats.junctionMaxDip
+  check(`分叉倒角带不下沉 (实测 ${(dip === undefined ? NaN : dip).toFixed(4)} m)`,
+    dip !== undefined && dip < 0.02, String(dip))
   // 两个根窗口不能挤在同一处: 取所有根窗口 rim 顶点的最小三维距离
   let minRootRim = Infinity
   for (let i = 0; i < rootRims.length; i++) {

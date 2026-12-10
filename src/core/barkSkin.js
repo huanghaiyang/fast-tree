@@ -744,7 +744,7 @@ function mixVertex(a, b, f) {
  * @param {{maxJumpDeg:number, minBulge:number}} metrics 倒角质量累计 (就地更新)
  * @returns {Array<Array<number>>} 由 rim 侧到根环侧的 3 圈顶点下标
  */
-function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
+function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs = null, rChild = 0) {
   // 每圈在倒角弧上的位置: **等分**。
   // 为什么不是"两端密中间疏" (2026-12 改): 着色上的跳变只取决于相邻两圈的法线夹角,
   // 也就是这两圈在**总转角**上隔多远, 跟路径曲率没关系。原来的 [0.24,0.52,0.78] 叠加
@@ -754,7 +754,44 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
   // 长度必须等于 FILLET_LOOPS (调用方的 stitch 循环按本数组长度推进)。
   const TS = Array.from({ length: FILLET_LOOPS }, (_, i) => (i + 1) / (FILLET_LOOPS + 1))
   const loops = TS.map(() => [])
+  // 倒角带的 UV 先记下来, 等所有圈都建好再统一写回 (理由见 meridian 循环里的注释)。
+  const uvPlan = []
+  const tPlan = []
   const axis = childAxis.clone().normalize()
+  // ---- 顶出约束 (2026-12 修"凹陷") ----
+  // 实测: 带顶点在 t∈[0.2,0.4) 有 61% 落在父枝实体**里面** (最深 0.15 m), t∈[0.4,0.7) 44%。
+  // 父枝这一段的壳已经被挖掉了 (洞口), 所以这些点是直接暴露在视线里的 —— 从洞口望进去
+  // 就是一圈下沉的槽, 也就是用户看到的"分叉凹陷"。成因: 倒角带的终点是子枝根环, 而子枝
+  // 根环的**内侧一半本来就在父枝体内** (管子必须穿过树干), 贝塞尔曲线于是整段往里钻。
+  // 修法: 只对**可见侧**子午线 (facing) 沿父枝径向把点推到表面之外 (gap ≥ 0), 再叠一个峰值
+  // 在 t≈0.35 的外鼓 —— 树叉基部本来就该有斜向膨大, 这个鼓包同时把子枝根环与洞口之间的
+  // 下切遮住。鼓度按子枝半径取并设上限, 避免大枝上鼓成球。
+  const bumpAmp = Math.min(0.18 * rChild, 0.045)
+  const radialQuery = (x, y, z) => {
+    let bd = Infinity, bR = 0, bqx = 0, bqy = 0, bqz = 0
+    for (let i = 0; i + 1 < parentSegs.length; i++) {
+      const f0 = parentSegs[i]
+      const f1 = parentSegs[i + 1]
+      const ex = f1.pos.x - f0.pos.x
+      const ey = f1.pos.y - f0.pos.y
+      const ez = f1.pos.z - f0.pos.z
+      const L2 = ex * ex + ey * ey + ez * ez
+      if (L2 < 1e-12) continue
+      let u = ((x - f0.pos.x) * ex + (y - f0.pos.y) * ey + (z - f0.pos.z) * ez) / L2
+      u = u < 0 ? 0 : (u > 1 ? 1 : u)
+      const qx = f0.pos.x + ex * u
+      const qy = f0.pos.y + ey * u
+      const qz = f0.pos.z + ez * u
+      const d = Math.hypot(x - qx, y - qy, z - qz)
+      if (d < bd) {
+        bd = d
+        bR = f0.radius + (f1.radius - f0.radius) * u
+        bqx = qx; bqy = qy; bqz = qz
+      }
+    }
+    return { gap: bd - bR, qx: bqx, qy: bqy, qz: bqz }
+  }
+  const canPush = !!(parentSegs && parentSegs.length > 1)
   // 配对基准: rim 与子环各自绕自己的质心按**方位角**配对。
   // 为什么不按弧长比例 (2026-12 修正): 洞口是长条矩形、子环是圆, 两环的弧长分布完全不同,
   // 按 u 硬配对会把"洞口左端"接给"子环右端", 弦长横跨整个洞口 —— 倒角穿过洞口内部
@@ -894,6 +931,8 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
     const facing = an[0] * c.normal[0] + an[1] * c.normal[1] + an[2] * c.normal[2] > -0.5
     // 弦方向 (倒角偏离直线的度量基准)
     const chx = dx / chord, chy = dy / chord, chz = dz / chord
+    // rim 顶点相对父枝"理想圆柱面"的偏差 (含 squash / 顶点噪声), 作为顶出的基准
+    const rimGap = canPush ? radialQuery(a.pos[0], a.pos[1], a.pos[2]).gap : 0
     let maxSag = 0
     for (let li = 0; li < TS.length; li++) {
       const t = TS[li]
@@ -918,6 +957,47 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
         py = ly + (py0 - ly) * am
         pz = lz + (pz0 - lz) * am
       }
+      // 质量指标 ③ (先算, 必须在顶出之前): 偏离弦线的量 (归一化)。倒角是"圆角"而不是
+      // "直切", 这个值应该落在 0.1~0.5 之间。顶出会改动位置, 用它算会得到无意义的大数。
+      const sag = (() => {
+        const rx2 = px - a.pos[0]
+        const ry2 = py - a.pos[1]
+        const rz2 = pz - a.pos[2]
+        const along = rx2 * chx + ry2 * chy + rz2 * chz
+        return Math.hypot(rx2 - chx * along, ry2 - chy * along, rz2 - chz * along) / chord
+      })()
+      if (sag > maxSag) maxSag = sag
+      // ---- 顶出父枝表面 (见函数顶部"顶出约束"注释) ----
+      // 只在可见侧做: 背面的子午线本来就该埋进父枝实体 (那里是实心的), 推出去会和
+      // 子枝侧壁、父枝背面打架。
+      // 基准取 **rim 自己的 gap** 而不是 0: 父枝截面有 squash/顶点噪声, 环顶点并不在
+      // "frame.radius 的理想圆柱"上 (实测洞口一圈比理想面低 6~7cm)。按 0 推会在洞口
+      // 边缘顶出一道台阶; 按 rim 的 gap 推, 带子才和洞口齐平再顺着鼓包抬起来。
+      if (canPush && facing) {
+        const bump = bumpAmp * Math.sin(Math.PI * Math.min(1, Math.pow(t, 1.6) / 0.92))
+        // 迭代 3 次: 沿径向推出去之后, 最近的轴线点会换一段 (锥形/弯曲的父枝尤其明显),
+        // 单次修正常常"推了个寂寞" —— 实测单次只能把内凹比例从 61% 压到 34%,
+        // 迭代后才会真正落到表面之外。
+        for (let it2 = 0; it2 < 3; it2++) {
+          const q = radialQuery(px, py, pz)
+          const want = (q.gap > rimGap ? q.gap : rimGap) + bump
+          if (want <= q.gap + 1e-5) break
+          const ox = px - q.qx
+          const oy = py - q.qy
+          const oz = pz - q.qz
+          const ol = Math.hypot(ox, oy, oz) || 1
+          const add = (want - q.gap) / ol
+          px += ox * add
+          py += oy * add
+          pz += oz * add
+        }
+        // 质量指标 ④: 相对**洞口表面**的下沉量 (米)。rim 的 gap 是基准 (父枝实际表面),
+        // 带子低于它 = 从洞口望进去是坑。修复前实测最深 0.15 m (61% 顶点低于表面),
+        // 现在应恒为 0 附近 —— selftest 用它守住"凹陷"不再复发。
+        const qEnd = radialQuery(px, py, pz)
+        const dip = rimGap - qEnd.gap
+        if (dip > metrics.maxDip) metrics.maxDip = dip
+      }
       // 法线插值参数: 与位置同用等分 t (不再叠 smoothstep)。
       // smoothstep 会把中间两步挤到一起, 等于把转角集中到两处; 等分才是转角均匀。
       const s = t
@@ -933,16 +1013,8 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
       // 质量指标 ②: 相对 rim 切平面的有符号抬升 (负数 = 陷进父枝表面, 会形成凹槽)
       const bulge = ((px - a.pos[0]) * an[0] + (py - a.pos[1]) * an[1] + (pz - a.pos[2]) * an[2]) / chord
       if (bulge < metrics.minBulge) metrics.minBulge = bulge
-      // 质量指标 ③: 偏离弦线的量 (归一化)。倒角是"圆角"而不是"直切", 这个值应该落在
-      // 0.1~0.5 之间; 接近 0 说明退化成斜切 (袖口), 大于 0.6 说明鼓出去要自交了。
-      const rx2 = px - a.pos[0]
-      const ry2 = py - a.pos[1]
-      const rz2 = pz - a.pos[2]
-      const along = rx2 * chx + ry2 * chy + rz2 * chz
-      const sag = Math.hypot(rx2 - chx * along, ry2 - chy * along, rz2 - chz * along) / chord
-      if (sag > maxSag) maxSag = sag
       const mix = (x, y) => x + (y - x) * s
-      loops[li].push(acc.vertex(
+      const vi = acc.vertex(
         px, py, pz,
         nx, ny, nz,
         mix(a.uv[0], c.uv[0]), mix(a.uv[1], c.uv[1]),
@@ -951,7 +1023,20 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
         mix(a.origin[0], c.origin[0]), mix(a.origin[1], c.origin[1]), mix(a.origin[2], c.origin[2]),
         mix(a.grow[0], c.grow[0]), mix(a.grow[1], c.grow[1]),
         s < 0.5 ? a.nodeId : c.nodeId,
-      ))
+      )
+      loops[li].push(vi)
+      // 倒角带的 UV 单独算 (见函数末尾的注释):
+      //   v = rim 的 v + 沿子午线走过的真实米数 (父枝与子枝的 v 起点完全不同,
+      //       线性插值会把两套原点混在一起, 近景就是一道被抹开的横带);
+      //   u = rim 的 u, 只在最后一圈才过渡到子环的 u (那一圈基本埋在父枝实体里,
+      //       把唯一的压缩藏在看不见的地方)。
+      const vBlend = Math.max(0, Math.min(1, (t - 0.72) / 0.28))
+      tPlan.push(facing ? t : -(t + 1))
+      uvPlan.push({
+        idx: vi,
+        u: a.uv[0] + (c.uv[0] - a.uv[0]) * vBlend,
+        v: a.uv[1] + Math.hypot(px - a.pos[0], py - a.pos[1], pz - a.pos[2]),
+      })
     }
     // 最后一圈 → 根环的法线跳变也计入 (跨到子枝侧壁的那一段)
     const dotEnd = Math.min(1, Math.max(-1,
@@ -962,6 +1047,15 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
     if (maxSag > (metrics.maxSag || 0)) metrics.maxSag = maxSag
     if (facing && maxSag < (metrics.minSag === undefined ? Infinity : metrics.minSag)) metrics.minSag = maxSag
   }
+  // 把算好的 UV 写回 (acc.vertex 已按旧规则写过一次, 这里覆盖)。
+  // 为什么必须重算: rim 的 uv[0]/uv[1] 是**父枝**的周长弧长 / 轴向弧长, 子环的是**子枝**
+  // 自己从根部起算的弧长 —— 两套原点完全没有关系。直接按 t 线性插值, 倒角带上就等于把
+  // "0.5 m 处" 混到 "0.05 m 处", 贴图在一圈里被压缩好几倍, 近景就是一圈抹开的横纹。
+  for (const e of uvPlan) {
+    acc.uv[e.idx * 2] = e.u
+    acc.uv[e.idx * 2 + 1] = e.v
+  }
+  loops.tPlan = tPlan
   return loops
 }
 
@@ -1631,13 +1725,15 @@ export function buildBarkSkin(skeleton, opts = {}) {
   // bridgeFailed 收集"环缺失"这种不该发生的不一致, 交给 stats 暴露 —— 不静默吞掉。
   let bridgeStrips = 0
   let bridgeTriangles = 0
+  // 调试: 每个分叉倒角带的顶点区间 (只在 opts.debug 时导出, 见 stats.junctionRanges)
+  const junctionRanges = []
   const bridgeFailed = []
   // 分叉质量: 倒角相邻圈的最大法线跳变 (度) 与最小有符号抬升 (负 = 陷进父枝表面)。
   // 两者都不是拓扑硬伤, 但直接决定"看起来是不是长出来的", 所以逐分叉累计后进 stats。
   // maxVisibleJumpDeg 只统计露在外面的子午线 (rim 法线与根环法线夹角 < 120°):
   // 山谷外侧的倒角埋在父枝实体里, 那里法线必然转 180°, 不该算进观感指标。
   // maxSag/minSag = 倒角点偏离弦线的最大/最小比例 (0 = 斜切, 0.1~0.5 = 正常圆角)。
-  const junctionMetrics = { maxJumpDeg: 0, maxVisibleJumpDeg: 0, minBulge: 0, maxSag: 0, minSag: Infinity }
+  const junctionMetrics = { maxJumpDeg: 0, maxVisibleJumpDeg: 0, minBulge: 0, maxSag: 0, minSag: Infinity, maxDip: 0 }
   for (const branch of branchList) {
     const p = plan.get(branch.index)
     for (const w of p.windows) {
@@ -1680,7 +1776,23 @@ export function buildBarkSkin(skeleton, opts = {}) {
       // "第一段很粗、最后一段很细"的密度跳变。细枝上不硬抬到 24: 那会让面数翻倍。
       const filletCount = Math.max(12, rim.length, B2.length)
       const childAxis = branchList[w.child].frames[0].dir
-      const loops = buildFilletLoops(acc, rim, B2, filletCount, childAxis, junctionMetrics)
+      // 父枝分叉附近 5 帧 (≈ ±2 圈), 供倒角带的"顶出父枝表面"约束做轴向查询。
+      // 注意: w.band 是**加密后**的环下标 (rings 由 skinFrames 生成), 不能用 frames 索引 ——
+      // 用错会查到树干基部, gap 直接变成 +0.6 m, 顶出约束静默失效。
+      const pFrames = skinFrames[parentBranch.index]
+      const pf0 = Math.max(0, w.band - 2)
+      const pf1 = Math.min(pFrames.length - 1, w.band + 3)
+      const pSegs = pFrames.slice(pf0, pf1 + 1)
+      const rChild = branchList[w.child].frames[0].radius
+      const bandVertStart = acc.vertexCount
+      const loops = buildFilletLoops(acc, rim, B2, filletCount, childAxis, junctionMetrics, pSegs, rChild)
+      // 调试用: 记录倒角带的顶点区间, 供 .tmp 探针量化"带子是否扎进父枝体内"。
+      junctionRanges.push({
+        child: w.child, parent: w.parentBranch,
+        bandStart: bandVertStart, bandEnd: acc.vertexCount,
+        rim: rim.slice(), childLoop: B2.slice(),
+        t: loops.tPlan ? loops.tPlan.slice() : [],
+      })
       let prev = rim
       for (const loop of loops) {
         bridgeTriangles += stitchLoops(acc, prev, loop, (u, v) => distanceBetween(acc, u, v))
@@ -1772,6 +1884,8 @@ export function buildBarkSkin(skeleton, opts = {}) {
     junctionMinBulge: junctionMetrics.minBulge,
     junctionSag: junctionMetrics.minSag === Infinity
       ? 0 : { min: junctionMetrics.minSag, max: junctionMetrics.maxSag },
+    junctionMaxDip: junctionMetrics.maxDip,
+    junctionRanges: opts.debug ? junctionRanges : undefined,
     caps,
     expectedWindows,
     plannedWindows,
@@ -1874,4 +1988,7 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
+
 

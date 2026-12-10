@@ -1941,6 +1941,8 @@ export function buildTree(params, options = {}) {
     : buildBarkSkin(barkSkeleton, {
       barkDetail: (P.lod && P.lod.barkDetail) || 1,
       validate: options.validate !== false,
+      // 只有显式传 debug 时才记录分叉倒角带的顶点区间 (调试探针用, 生产路径零开销)
+      debug: options.debug === true,
     })
   // 把半径约束的统计挂进蒙皮统计, 便于自检/调试面板查看"压细了多少根枝"。
   skin.stats.radiusClamp = radiusClamp
