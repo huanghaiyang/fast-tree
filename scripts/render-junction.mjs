@@ -166,6 +166,8 @@ const RW = W * SS
 const RH = H * SS
 const color = new Float32Array(RW * RH * 3)
 const depth = new Float32Array(RW * RH).fill(Infinity)
+// 三角形 id 缓冲: --probe x,y 时用来指认"这个像素是哪个三角形画的", 排查几何归属用
+const tid = new Int32Array(RW * RH).fill(-1)
 
 // 背景: 深蓝渐变 (与 .shots/sculpt-skin-full.png 的观感一致)
 for (let y = 0; y < RH; y++) {
@@ -266,6 +268,7 @@ for (let t = 0; t < triCount; t++) {
       const o = y * RW + x
       if (z >= depth[o]) continue
       depth[o] = z
+      tid[o] = t
 
       const wp = add(add(mul(p0, w0), mul(p1, w1)), mul(p2, w2))
       let n
@@ -298,6 +301,32 @@ for (let t = 0; t < triCount; t++) {
       color[ci] = cr
       color[ci + 1] = cg
       color[ci + 2] = cb
+    }
+  }
+}
+
+// ---------- 探针: 打印某像素背后的三角形及其顶点/法线/绕序朝向 ----------
+{
+  const pr = arg('probe', '')
+  if (pr) {
+    const [px0, py0] = pr.split(',').map(Number)
+    const o = Math.round((py0 + 0.5) * SS) * RW + Math.round((px0 + 0.5) * SS)
+    const t = tid[Math.min(tid.length - 1, Math.max(0, o))]
+    if (t < 0) console.log('probe: 该像素没有几何 (背景)')
+    else {
+      const gi = [0, 1, 2].map((k) => (idx ? idx[t * 3 + k] : t * 3 + k))
+      const P = gi.map((i) => v3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]))
+      const N = nor ? gi.map((i) => v3(nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2])) : null
+      const fn = norm(cross(sub(P[1], P[0]), sub(P[2], P[0])))
+      console.log(`probe (${px0},${py0}) -> tri #${t} verts [${gi.join(', ')}]`)
+      P.forEach((p, k) => console.log(`  v${k} (${p.x.toFixed(4)}, ${p.y.toFixed(4)}, ${p.z.toFixed(4)})` +
+        (N ? `  n (${N[k].x.toFixed(3)}, ${N[k].y.toFixed(3)}, ${N[k].z.toFixed(3)})` : '')))
+      console.log(`  面法线 (${fn.x.toFixed(3)}, ${fn.y.toFixed(3)}, ${fn.z.toFixed(3)})`)
+      for (const [k, n] of [['a', fn], ['n0', N && N[0]]]) {
+        if (!n) continue
+        const s = dot(n, norm(sub(eye, P[0])))
+        console.log(`  ${k} 与视线方向点积 ${s.toFixed(3)} ${s < 0 ? '(朝内/背面)' : ''}`)
+      }
     }
   }
 }
