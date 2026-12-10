@@ -1994,6 +1994,15 @@ console.log('\n[32] 分叉开口对中与根部圆度')
   }
   check(`分叉窗口轴向对中 (树枝 |轴向偏差| < 0.3×半径+1cm, 最大 ${maxAxial.toFixed(3)}m)`, badAxial === 0, `${badAxial} 个超限`)
   check('粗树枝根部圆度 (ring0 短/长轴 > 0.85)', minAspect > 0.85, minAspect.toFixed(3))
+  // 分叉倒角 (分叉处是"几何圆角"而不是"插上去的管 + 一圈袖口") 的三条硬指标:
+  //   ① 每处的倒角中间环数 = 3 (少于 2 圈就不构成圆角剖面)
+  //   ② 可见侧相邻圈法线跳变 < 60° (再大侧光下会看到折带; 埋在父枝里的内侧必然转 180°, 不计)
+  //   ③ 倒角偏离弦线比例 max < 0.6 (再大相邻子午线会自交)
+  check('分叉倒角圈数 = 3', skin.stats.filletLoops === 3, String(skin.stats.filletLoops))
+  check(`分叉可见侧法线跳变 < 60° (实测 ${skin.stats.junctionVisibleJumpDeg.toFixed(1)}°)`,
+    skin.stats.junctionVisibleJumpDeg < 60, skin.stats.junctionVisibleJumpDeg.toFixed(1))
+  const sag = skin.stats.junctionSag
+  check(`分叉倒角弧高 < 0.6 弦长 (实测 ${sag.max.toFixed(2)})`, sag.max > 0 && sag.max < 0.6, sag.max.toFixed(3))
   // 两个根窗口不能挤在同一处: 取所有根窗口 rim 顶点的最小三维距离
   let minRootRim = Infinity
   for (let i = 0; i < rootRims.length; i++) {

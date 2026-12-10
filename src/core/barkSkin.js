@@ -54,6 +54,15 @@ import { validateSkin } from './meshTopology.js'
 const TAU = Math.PI * 2
 
 /**
+ * 分叉倒角的中间环数量 (rim 与子枝根环之间)。
+ *
+ * 3 圈: 相邻圈的法线转角 ≈ 总夹角/4 (典型 40~60° 的分叉 → 每步 10~15°),
+ * 三角带内部再线性插值后, 侧光下看不出分界; 2 圈时每步 20°+, 平直着色下仍有环;
+ * 4 圈以上收益递减, 只多出面数。
+ */
+const FILLET_LOOPS = 3
+
+/**
  * 平滑阶跃 3u²-2u³: 0→1 且两端导数为 0。
  * 截面的形状过渡 (基部 flare / 末梢收尖) 用它而不是线性插值, 否则过渡区两端
  * 会留下肉眼可见的折线棱。
@@ -218,6 +227,62 @@ function childBaseRadius(child) {
 }
 
 /**
+ * 分叉圆角的局部几何: 洞口该开多大、子枝根环该抬多高。
+ *
+ * 为什么需要算它而不是套固定倍数 (2026-12 修"分叉像插上去的圆柱"):
+ *   1) 洞口不是"直径 2r 的圆", 而是子枝圆柱与父枝曲面的交线。子枝轴与父枝表面法线
+ *      夹角 β 越大 (越贴表面), 交线椭圆沿轴向投影方向被拉长 1/cosβ 倍; 固定 2r 的洞口
+ *      在粗斜枝上会切得比真实交线小, 领口被挤成褶子。
+ *   2) 根环如果正好落在父枝表面 (环心在表面点上), rim 与根环几乎重合, 中间没有材料,
+ *      倒角只能压成一条"袖口"。把根环沿子枝轴抬出 (baseLift), 环心离表面就有一个
+ *      真实高度 ≈ 1.15×圆角半径, 倒角才有鼓包空间。
+ *
+ * 椭圆几何: 半径为 r' 的圆柱, 轴与切平面法线夹角 β, 与切平面相交得到椭圆,
+ *   长半轴 A = r'/cosβ (沿轴在切平面上的投影方向 p), 短半轴 B = r'。
+ * 洞口是轴向 (e_a) × 周向 (e_c) 的矩形, 两个方向的半宽由椭圆在该方向上的极值给出:
+ *   half = sqrt(A²·(p·e)² + B²·(1-(p·e)²))。
+ * 直接用 1/cosβ 乘两个方向会高估洞口 (粗斜枝上会切掉半圈父枝), 所以必须按方向分解。
+ *
+ * @param {object} child 子分支骨架 (读 frames[0].dir / frames[0].pos / render)
+ * @param {object} parentFrame 父分支在贴合处的帧 (读 pos / dir / radius)
+ * @param {THREE.Vector3} surfaceNormal 父分支在该方位的表面法线 (单位向量)
+ * @returns {{cosBeta:number, fillet:number, rChild:number, rParent:number,
+ *            halfA:number, halfC:number, baseLift:number}}
+ *   halfA = 沿父枝轴向的洞口半宽 (米); halfC = 周向半宽 (米); baseLift = 根环沿子枝轴的抬升量 (米)
+ */
+function filletGeom(child, parentFrame, surfaceNormal) {
+  const d0 = child.frames[0].dir.clone().normalize()
+  const n = surfaceNormal.clone().normalize()
+  // β = 子枝轴与父枝表面法线的夹角; 下限 0.34 (~70°) 防止 1/cosβ 在贴表面时爆掉。
+  // 贴表面的枝条本来就细, 洞口继续放大只会把父枝切穿, 截断比膨胀安全。
+  const cosBeta = Math.max(0.34, Math.min(1, Math.abs(d0.dot(n))))
+  const rChild = childBaseRadius(child)
+  const rParent = Math.max(1e-6, parentFrame.radius || rChild)
+  // 圆角半径: 子枝半径的一半, 且不超过父枝半径的 1/3 (粗子枝贴到树干上时长太大,
+  // 洞口会吃掉父枝的大半圈, 桥接退化成薄壳)。
+  const fillet = Math.max(0.0015, Math.min(0.5 * rChild, 0.33 * rParent))
+  const rEff = rChild + fillet
+  const A = rEff / cosBeta
+  const B = rEff
+  // 交线椭圆长轴方向 = 子枝轴在父枝切平面上的投影 (退化时 A = B, 方向无关紧要)
+  const p = d0.clone().addScaledVector(n, -d0.dot(n))
+  if (p.lengthSq() < 1e-10) p.copy(anyPerp(n))
+  p.normalize()
+  // 父枝轴向的切向分量: 洞口的"高度"沿这个方向量
+  const ea = parentFrame.dir.clone().addScaledVector(n, -parentFrame.dir.dot(n))
+  if (ea.lengthSq() < 1e-10) anyPerp(n, ea)
+  ea.normalize()
+  const pa = Math.abs(p.dot(ea))
+  const pc = Math.sqrt(Math.max(0, 1 - pa * pa))
+  const halfA = Math.sqrt(A * A * pa * pa + B * B * (1 - pa * pa))
+  const halfC = Math.sqrt(A * A * pc * pc + B * B * (1 - pc * pc))
+  // 根环抬升: 抬升后环心离表面的高度 ≈ 1.15×圆角半径, 倒角鼓包才有厚度;
+  // 0.9r 上限保证细枝不会被抬到自己的第 1 圈之外 (那里还有一次按环距的钳制)。
+  const baseLift = Math.min(0.9 * rChild, Math.max(0.2 * fillet, (1.15 * fillet) / cosBeta))
+  return { cosBeta, fillet, rChild, rParent, halfA, halfC, baseLift }
+}
+
+/**
  * 与 buildTube 一致的平行移动坐标系 (只依赖骨架帧, 与周向分段数无关)。
  *
  * 为什么必须"平行移动"而不是每帧重新叉乘某个固定参考轴: 当枝条方向接近参考轴 (例如
@@ -280,8 +345,10 @@ function buildRingBases(frames) {
  * @param {object} branch 父分支 (frames 是**蒙皮帧**, 已含分叉处加密环, 见 buildSkinFrames)
  * @param {Array<number>} children 挂在它上面的子分支 index 列表
  * @param {Map<number, {parentBranch:number, band:number, tGlobal:number,
- *        azimuth:number, surfaceNormal:THREE.Vector3, childRadius:number}>} attachOf
- *        子分支 -> 贴合信息 (band/azimuth/childRadius 是这里要用的)
+ *        azimuth:number, surfaceNormal:THREE.Vector3, childRadius:number,
+ *        windowRadius?:number}>} attachOf
+ *        子分支 -> 贴合信息 (band/azimuth/windowRadius 是这里要用的;
+ *        windowRadius = 交线椭圆周向半宽, 缺省时退回 childRadius)
  * @param {number} barkDetail LOD 倍率
  * @returns {{M:number, windows:Array<{child:number, band:number, start:number,
  *            K:number, parentBranch:number}>, K:Map<number, number>, failed?:boolean}}
@@ -317,9 +384,12 @@ function planBranchWindows(branch, children, attachOf, barkDetail) {
   for (const [, it] of info) {
     // 父枝"在那个高度"的平均外廓半径: 取环带上下两圈的平均值 (窗口跨两圈)。
     const rParent = 0.5 * (averageRingRadius(branch, it.band) + averageRingRadius(branch, it.band + 1))
-    // ratio 是"子枝半径 / 父枝半径"。0.06 下限保证窗口至少有可见宽度;
+    // ratio 是"洞口半宽 / 父枝半径"。0.06 下限保证窗口至少有可见宽度;
     // 0.92 上限是因为 asin 在自变量趋 1 时导数爆炸 (角度趋 π), 再大就没有桥接意义了。
-    const ratio = Math.max(0.06, Math.min(0.92, it.childRadius / Math.max(1e-6, rParent)))
+    // 分子用 windowRadius (交线椭圆周向半宽 = (子枝半径+圆角)/cosβ 按方向分解),
+    // 而不是裸的子枝半径: 斜插的枝洞口本来就更宽, 用裸半径会把洞口切小、领口挤成褶子。
+    const wR = it.windowRadius === undefined ? it.childRadius : it.windowRadius
+    const ratio = Math.max(0.06, Math.min(0.92, wR / Math.max(1e-6, rParent)))
     // 弦对角: 圆管贴在圆柱面上, 开口所张的圆心角 ≈ 2·asin(r_child / r_parent)。
     // 小比值时 ≈ 2·ratio (线性), 大比值时比线性更快外扩 —— 这正是需要的: 粗子枝要占更大的洞。
     it.angle = 2 * Math.asin(ratio)
@@ -641,87 +711,295 @@ function mixVertex(a, b, f) {
 }
 
 /**
- * 窗口 rim 与子枝 ring0 之间的中间领口环: 把又长又平的桥接三角面细分成两层
+ * 分叉倒角: rim 与子枝根环之间的 3 圈圆弧过渡 —— "真·一体化蒙皮"的核心几何。
  *
- * 做法: 对每个 u ∈ [0,1), 在 rim 上按弧长取一点、在子枝 ring0 上按同一弧长进度取一点,
- * 位置取 45% 处的中间点, 再沿 rim 的**父枝表面法线**把落在表面以内的部分抬出去
- * (抬出量封顶 0.45×子枝根部半径)。
+ * 为什么不再用"中间点 45% 线性插值 + 单圈环"(2026-12 之前):
+ *   只有一圈中间环时, 无论法线取父枝还是取子枝, 另一侧都会留下 ≥30° 的法线跳变 ——
+ *   侧光下就是一圈"袖口"暗带; 位置又是线性插值, rim → 领口这一段与父枝表面不相切,
+ *   能看出折棱。这不是调参问题, 是"一层环 + 线性插值"这套构造的自由度不够。
  *
- * 为什么法线必须取父枝 rim 而不是两侧混合 (2026-11 修复"枝基不贴合"):
- *   混合得到的法线既不是父枝的也不是子枝的, 与父枝法线平均差 27° (最大 89°),
- *   侧光下整圈领口会变成一条明暗带 —— 看上去就是一截"贴"上去的袖口。
- *   取 rim 的法线后, rim -> 领口这一段与父枝同向, 光照连续; 真正的"枝干抬起"
- *   只发生在领口 -> 子枝 ring0 这一段, 明暗过渡落在枝干自身的转折处, 符合预期。
- *   UV/顶点色仍保留 50/50 混合: 父枝与子枝的树皮 UV 起点相差可达数米 (UV 以米为单位),
- *   单取一侧会把这整段落差压进几厘米宽的领口里, 变成一条拉伸模糊的带子。
- *   位置另外要抬到切平面上: rim 在表面, ring0 被压进表面 (attachRadius×0.92),
- *   纯中点会落在表面以内, 侧看就是枝基周围的一圈凹槽。
+ * 现在的做法: 每个点用三次贝塞尔取样, 两端切线由约束给定 ——
+ *   P0 = rim 点 A, 切线 T0 = 父枝切平面内指向根环的方向 (与父表面相切);
+ *   P3 = 子枝根环点 C, 切线 T3 = 子枝轴 (与子枝侧壁相切);
+ *   P1 = A + T0·k, P2 = C − axis·k, k = 0.42·|C−A|。
+ * 两端各有一段与相邻曲面共切的过渡, 中间自然鼓出圆角 —— 观感是"长出来的枝",
+ * 而不是"插上去的管 + 一圈袖口"。
  *
- * 为什么必须有它: 直接 stitch(rim, childRing0) 时, 洞口跨度大而两侧顶点数不同,
- * zipper 会拉出跨越大半个洞口的狭长三角形 (斜鳍), 光照上是一条条暗棱, 蒙皮形变
- * 时也会明显穿帮。插一层中间环后每段跨度减半, 观感立刻正常。
+ * 法线沿同一条参数做球面插值 (nlerp): 每圈只转约 夹角/(圈数+1) ≈ 10~15°,
+ * 三角带内部再线性插值, 光照上看不出分界。位置与法线都用 smoothstep 缓动,
+ * 两端导数为 0, 与相邻环带衔接处也不会出现折线。
  *
- * 拓扑安全性: 它只**新增**一圈内部顶点, 不改变洞口边界 (rim 与 ring0 仍是原顶点),
- * 所以无论插几层, 结果仍是 2-manifold (两条边界环 + 中间环, 各自被恰好 2 个面共享)。
+ * 属性 (wind/phase/origin/grow/uv/color) 按同一参数过渡: 起点是父枝的值, 终点严格
+ * 等于子枝根环的值 —— 风吹/生长时倒角既不相对父枝滑动, 也不会在根环那一圈出现属性断差。
+ *
+ * 拓扑安全性不变: 只新增内部环, rim 与根环仍是原顶点, 每个三角带两侧各被恰好两个面
+ * 共享, 仍是 2-manifold。
  *
  * @param {GeoAcc} acc 顶点累加器 (会写入新顶点)
  * @param {Array<number>} rim 父枝洞口边界环 (顶点下标, 已按边界走向排序)
- * @param {Array<number>} child 子枝根环 (顶点下标, 已按最近接缝旋转对齐)
- * @param {number} count 领口环的顶点数 (取两者中较大者, 至少 24, 让细分足够均匀)
- * @returns {Array<number>} 新写入的领口环顶点下标数组
+ * @param {Array<number>} child 子枝根环 (已按最近接缝旋转对齐)
+ * @param {number} count 每圈顶点数 (取 rim/子环较大者, 至少 24)
+ * @param {THREE.Vector3} childAxis 子枝根部轴向 (单位向量, 指向梢部)
+ * @param {{maxJumpDeg:number, minBulge:number}} metrics 倒角质量累计 (就地更新)
+ * @returns {Array<Array<number>>} 由 rim 侧到根环侧的 3 圈顶点下标
  */
-function buildCollarLoop(acc, rim, child, count) {
-  const out = []
-  // 子枝根部半径: 按子环顶点到质心的平均距离估, 只用来给"抬出表面"的高度封顶。
-  let cx = 0, cy = 0, cz = 0
-  for (const vi of child) {
-    cx += acc.position[vi * 3]
-    cy += acc.position[vi * 3 + 1]
-    cz += acc.position[vi * 3 + 2]
-  }
-  const cn = Math.max(1, child.length)
-  cx /= cn; cy /= cn; cz /= cn
-  let childR = 0
-  for (const vi of child) {
-    childR += Math.hypot(
-      acc.position[vi * 3] - cx,
-      acc.position[vi * 3 + 1] - cy,
-      acc.position[vi * 3 + 2] - cz,
-    )
-  }
-  childR /= cn
-  // 抬出高度的上限: 0.45×子枝根部半径。
-  // 只按"到父枝切平面的深度"抬, 不无条件外推 —— 洞口很大时切线平面离圆柱面很远,
-  // 不封顶会在枝基周围鼓出一个平台。
-  const liftCap = 0.45 * childR
+function buildFilletLoops(acc, rim, child, count, childAxis, metrics) {
+  // 每圈在贝塞尔参数上的位置: 两端密、中间疏 —— 曲率最大处在两端, 那里需要更细。
+  // 长度必须等于 FILLET_LOOPS (调用方的 stitch 循环按本数组长度推进)。
+  const TS = [0.24, 0.52, 0.78]
+  const loops = TS.map(() => [])
+  const axis = childAxis.clone().normalize()
+  // 配对基准: rim 与子环各自绕自己的质心按**方位角**配对。
+  // 为什么不按弧长比例 (2026-12 修正): 洞口是长条矩形、子环是圆, 两环的弧长分布完全不同,
+  // 按 u 硬配对会把"洞口左端"接给"子环右端", 弦长横跨整个洞口 —— 倒角穿过洞口内部
+  // (bulge 变负), 两端法线还可能接近反向 (线性插值退化)。按方位角配对才是倒角的本义:
+  // 洞口边界上某个方向的点, 对应子枝侧壁同一方向的点。
+  const rimC = loopCentroid(acc, rim)
+  const childC = loopCentroid(acc, child)
+  const nAvg = loopAverageNormal(acc, rim)
+  const e1 = anyPerp(nAvg).normalize()
+  const e2 = new THREE.Vector3().crossVectors(nAvg, e1).normalize()
+  const childAng = loopAngles2D(acc, child, childC, e1, e2)
   for (let i = 0; i < count; i++) {
     const u = i / count
     const a = sampleLoopVertex(acc, rim, u)
-    const b = sampleLoopVertex(acc, child, u)
-    // 位置取 45% 处的中间点, 法线**直接取父枝 rim**: 领口第一段 (rim -> collar)
-    // 因此与父枝表面同向, 光照连续。之前法线用 50/50 混合, 实测与父枝法线平均差 27°
-    // (最大 89°), 侧光下整圈领口就是一条明暗带 —— 这是"树枝根部与父枝不贴合"最直接的来源。
-    // UV/顶点色仍按 45% 混合: 树皮 UV 以米为单位, 父枝与子枝的 UV 起点天然相差很远,
-    // 单取父枝 UV 会把这整段落差压进几厘米宽的领口里, 反而变成一条拉伸模糊带。
-    const m = mixVertex(a, b, 0.45)
-    const nx = a.normal[0], ny = a.normal[1], nz = a.normal[2]
-    // 有符号深度: >0 表示中间点落在父枝表面以内 (洞口里)。
-    const d = (a.pos[0] - m.pos[0]) * nx + (a.pos[1] - m.pos[1]) * ny + (a.pos[2] - m.pos[2]) * nz
-    // 只向外抬 (d>0), 且不超过 liftCap: 领口环贴到父枝切平面上, 不再陷进表面。
-    const lift = d > 0 ? Math.min(d, liftCap) : 0
-    // wind / phase / origin / grow 也取父枝 rim: 领口环是贴在父枝表面上的,
-    // 让它跟着父枝一起摆, 否则风吹时领口与父枝之间会出现相对滑动的小裂缝。
-    out.push(acc.vertex(
-      m.pos[0] + nx * lift, m.pos[1] + ny * lift, m.pos[2] + nz * lift,
-      nx, ny, nz,
-      m.uv[0], m.uv[1],
-      m.color[0], m.color[1], m.color[2],
-      a.wind, a.phase,
-      a.origin[0], a.origin[1], a.origin[2],
-      a.grow[0], a.grow[1], a.nodeId,
-    ))
+    if (!a) continue
+    // 当前 rim 点的方位角 -> 子环上同方位的参数; 查不到时退回弧长比例 (不会留洞)
+    const rx = a.pos[0] - rimC.x
+    const ry = a.pos[1] - rimC.y
+    const rz = a.pos[2] - rimC.z
+    const ang = Math.atan2(
+      rx * e2.x + ry * e2.y + rz * e2.z,
+      rx * e1.x + ry * e1.y + rz * e1.z,
+    )
+    const uc = angleToParam(childAng, ang)
+    const c = sampleLoopVertex(acc, child, uc === null ? u : uc)
+    if (!c) continue
+    const dx = c.pos[0] - a.pos[0]
+    const dy = c.pos[1] - a.pos[1]
+    const dz = c.pos[2] - a.pos[2]
+    const chord = Math.hypot(dx, dy, dz)
+    // 退化 (rim 与根环几乎重合): 没有倒角空间, 退回线性混合, 保证拓扑仍然闭合。
+    if (chord < 1e-6) {
+      for (let k = 0; k < TS.length; k++) {
+        const m = mixVertex(a, c, TS[k])
+        loops[k].push(acc.vertex(
+          m.pos[0], m.pos[1], m.pos[2],
+          m.normal[0], m.normal[1], m.normal[2],
+          m.uv[0], m.uv[1],
+          m.color[0], m.color[1], m.color[2],
+          m.wind, m.phase,
+          m.origin[0], m.origin[1], m.origin[2],
+          m.grow[0], m.grow[1], m.nodeId,
+        ))
+      }
+      continue
+    }
+    // 端点切线: T0 投到父枝切平面上 (与父表面相切), T3 = 子枝轴 (与侧壁相切)。
+    const an = a.normal
+    const dn = dx * an[0] + dy * an[1] + dz * an[2]
+    let t0x = dx - an[0] * dn
+    let t0y = dy - an[1] * dn
+    let t0z = dz - an[2] * dn
+    const t0l = Math.hypot(t0x, t0y, t0z)
+    if (t0l < 1e-9) {
+      // 根环正好在 rim 的法线方向上 (极端情况): 任意取一个切向, 曲线仍然连续
+      t0x = axis.y * an[2] - axis.z * an[1]
+      t0y = axis.z * an[0] - axis.x * an[2]
+      t0z = axis.x * an[1] - axis.y * an[0]
+      const l = Math.hypot(t0x, t0y, t0z) || 1
+      t0x /= l; t0y /= l; t0z /= l
+    } else {
+      t0x /= t0l; t0y /= t0l; t0z /= t0l
+    }
+    // 控制点距离: 0.36 是圆弧的贝塞尔近似系数 (90° 圆弧的理论值 ≈ 0.5523;
+    // 取小一点让曲线更贴内圆角, 不会鼓成平台, 也降低相邻子午线互相穿插的概率)。
+    const k = 0.36 * chord
+    const p1x = a.pos[0] + t0x * k
+    const p1y = a.pos[1] + t0y * k
+    const p1z = a.pos[2] + t0z * k
+    const p2x = c.pos[0] - axis.x * k
+    const p2y = c.pos[1] - axis.y * k
+    const p2z = c.pos[2] - axis.z * k
+    // 上一段的法线 (用于累计相邻圈的法线跳变)
+    let pnx = an[0], pny = an[1], pnz = an[2]
+    // 可见侧判定: rim 法线与子环法线夹角 < 120° 的子午线才是露在外面的"山谷";
+    // 另一侧 (接近反向) 的倒角整个埋在父枝实体里, 那里法线必须转 180°,
+    // 把它算进"最大跳变"只会得到一个永远达标的假指标。
+    const facing = an[0] * c.normal[0] + an[1] * c.normal[1] + an[2] * c.normal[2] > -0.5
+    // 弦方向 (倒角偏离直线的度量基准)
+    const chx = dx / chord, chy = dy / chord, chz = dz / chord
+    let maxSag = 0
+    for (let li = 0; li < TS.length; li++) {
+      const t = TS[li]
+      const it = 1 - t
+      const b0 = it * it * it
+      const b1 = 3 * it * it * t
+      const b2 = 3 * it * t * t
+      const b3 = t * t * t
+      const px = b0 * a.pos[0] + b1 * p1x + b2 * p2x + b3 * c.pos[0]
+      const py = b0 * a.pos[1] + b1 * p1y + b2 * p2y + b3 * c.pos[1]
+      const pz = b0 * a.pos[2] + b1 * p1z + b2 * p2z + b3 * c.pos[2]
+      const s = t * t * (3 - 2 * t)
+      // 法线走球面插值: 线性插值在两端接近反向时会缩到零向量, 归一化后方向乱跳。
+      const nrm = slerpNormal(an, c.normal, s)
+      const nx = nrm[0], ny = nrm[1], nz = nrm[2]
+      // 质量指标 ①: 相邻圈的法线夹角 (光照连续性)
+      const dot = Math.min(1, Math.max(-1, nx * pnx + ny * pny + nz * pnz))
+      const jump = Math.acos(dot) * 180 / Math.PI
+      if (jump > metrics.maxJumpDeg) metrics.maxJumpDeg = jump
+      if (facing && jump > (metrics.maxVisibleJumpDeg || 0)) metrics.maxVisibleJumpDeg = jump
+      pnx = nx; pny = ny; pnz = nz
+      // 质量指标 ②: 相对 rim 切平面的有符号抬升 (负数 = 陷进父枝表面, 会形成凹槽)
+      const bulge = ((px - a.pos[0]) * an[0] + (py - a.pos[1]) * an[1] + (pz - a.pos[2]) * an[2]) / chord
+      if (bulge < metrics.minBulge) metrics.minBulge = bulge
+      // 质量指标 ③: 偏离弦线的量 (归一化)。倒角是"圆角"而不是"直切", 这个值应该落在
+      // 0.1~0.5 之间; 接近 0 说明退化成斜切 (袖口), 大于 0.6 说明鼓出去要自交了。
+      const rx2 = px - a.pos[0]
+      const ry2 = py - a.pos[1]
+      const rz2 = pz - a.pos[2]
+      const along = rx2 * chx + ry2 * chy + rz2 * chz
+      const sag = Math.hypot(rx2 - chx * along, ry2 - chy * along, rz2 - chz * along) / chord
+      if (sag > maxSag) maxSag = sag
+      const mix = (x, y) => x + (y - x) * s
+      loops[li].push(acc.vertex(
+        px, py, pz,
+        nx, ny, nz,
+        mix(a.uv[0], c.uv[0]), mix(a.uv[1], c.uv[1]),
+        mix(a.color[0], c.color[0]), mix(a.color[1], c.color[1]), mix(a.color[2], c.color[2]),
+        mix(a.wind, c.wind), mix(a.phase, c.phase),
+        mix(a.origin[0], c.origin[0]), mix(a.origin[1], c.origin[1]), mix(a.origin[2], c.origin[2]),
+        mix(a.grow[0], c.grow[0]), mix(a.grow[1], c.grow[1]),
+        s < 0.5 ? a.nodeId : c.nodeId,
+      ))
+    }
+    // 最后一圈 → 根环的法线跳变也计入 (跨到子枝侧壁的那一段)
+    const dotEnd = Math.min(1, Math.max(-1,
+      pnx * c.normal[0] + pny * c.normal[1] + pnz * c.normal[2]))
+    const jumpEnd = Math.acos(dotEnd) * 180 / Math.PI
+    if (jumpEnd > metrics.maxJumpDeg) metrics.maxJumpDeg = jumpEnd
+    if (facing && jumpEnd > (metrics.maxVisibleJumpDeg || 0)) metrics.maxVisibleJumpDeg = jumpEnd
+    if (maxSag > (metrics.maxSag || 0)) metrics.maxSag = maxSag
+    if (facing && maxSag < (metrics.minSag === undefined ? Infinity : metrics.minSag)) metrics.minSag = maxSag
+  }
+  return loops
+}
+
+/**
+ * 闭合环的质心 (位置平均值)。倒角配对的方位角基准点: rim 与子环各自算,
+ * 两者在空间上几乎重合 (子环在洞口正上方), 所以"同方位"配对是良定义的。
+ *
+ * @param {GeoAcc} acc 顶点累加器
+ * @param {Array<number>} loop 闭合环顶点下标
+ * @returns {THREE.Vector3} 质心 (环为空时返回原点)
+ */
+function loopCentroid(acc, loop) {
+  const v = new THREE.Vector3()
+  if (!loop.length) return v
+  for (const i of loop) v.x += acc.position[i * 3], v.y += acc.position[i * 3 + 1], v.z += acc.position[i * 3 + 2]
+  return v.multiplyScalar(1 / loop.length)
+}
+
+/**
+ * 闭合环的平均法线 (顶点法线求和后归一化), 用作方位角参考平面的法线。
+ * 退化 (总长为 0) 时返回 +Y, 保证 anyPerp 仍能得到一个有效正交基。
+ *
+ * @param {GeoAcc} acc 顶点累加器
+ * @param {Array<number>} loop 闭合环顶点下标
+ * @returns {THREE.Vector3} 单位平均法线
+ */
+function loopAverageNormal(acc, loop) {
+  const v = new THREE.Vector3()
+  for (const i of loop) v.x += acc.normal[i * 3], v.y += acc.normal[i * 3 + 1], v.z += acc.normal[i * 3 + 2]
+  if (v.lengthSq() < 1e-12) v.set(0, 1, 0)
+  return v.normalize()
+}
+
+/**
+ * 环上每个顶点相对质心的方位角 (在 e1/e2 平面内), 并**展开成单调递增**序列。
+ *
+ * 展开: 环是闭合的, atan2 在 ±π 处会跳变; 逐点补 2π 让表单调递增,
+ * 后面的 angleToParam 才能用二分查找。单调方向跟随该环自身的顶点走向 (CW 或 CCW 都行),
+ * 配对时两边各自用自己的走向即可 —— 只要参数是"同一方位"。
+ *
+ * @param {GeoAcc} acc 顶点累加器
+ * @param {Array<number>} loop 闭合环顶点下标
+ * @param {THREE.Vector3} center 质心
+ * @param {THREE.Vector3} e1 角度 0 方向 (单位)
+ * @param {THREE.Vector3} e2 角度 90° 方向 (单位)
+ * @returns {Array<number>} 单调递增的方位角表 (长度 = 环顶点数)
+ */
+function loopAngles2D(acc, loop, center, e1, e2) {
+  const out = []
+  for (const i of loop) {
+    const dx = acc.position[i * 3] - center.x
+    const dy = acc.position[i * 3 + 1] - center.y
+    const dz = acc.position[i * 3 + 2] - center.z
+    out.push(Math.atan2(dx * e2.x + dy * e2.y + dz * e2.z, dx * e1.x + dy * e1.y + dz * e1.z))
+  }
+  for (let k = 1; k < out.length; k++) {
+    while (out[k] < out[k - 1] - 1e-12) out[k] += TAU
   }
   return out
+}
+
+/**
+ * 方位角 -> 环上的归一化参数 u (0..1)。表由 loopAngles2D 给出 (单调递增)。
+ *
+ * 环闭合: 表尾与表头相差 2π, 所以把目标角折进 [table[0], table[0]+2π) 后二分,
+ * 落在最后一段时把区间端点当作 table[0]+2π。
+ *
+ * @param {Array<number>} table 单调递增的方位角表
+ * @param {number} ang 目标方位角 (弧度)
+ * @returns {number|null} 归一化参数; 表太短 (<3 点) 时返回 null (调用方退回避处理)
+ */
+function angleToParam(table, ang) {
+  const n = table.length
+  if (n < 3) return null
+  const first = table[0]
+  let a = ang
+  while (a < first) a += TAU
+  while (a >= first + TAU) a -= TAU
+  let lo = 0
+  let hi = n - 1
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1
+    if (table[mid] <= a) lo = mid
+    else hi = mid
+  }
+  const a0 = table[lo]
+  const a1 = lo + 1 < n ? table[lo + 1] : first + TAU
+  const f = a1 - a0 < 1e-9 ? 0 : Math.min(1, Math.max(0, (a - a0) / (a1 - a0)))
+  return (lo + f) / n
+}
+
+/**
+ * 两个单位法线之间的球面插值 (slerp)。
+ *
+ * 为什么不用 nlerp: 两端接近反向时线性插值会经过零向量, 归一化后方向完全乱跳
+ * (实测单步 126°), 三角带的着色会炸开。反向 (夹角 ≈ 180°) 时测地线不唯一,
+ * 这里直接取较近的一端, 保证结果始终是有效单位向量而不是垃圾方向。
+ *
+ * @param {number[]|Float32Array} a 单位法线 (长度 3)
+ * @param {number[]} b 单位法线 (长度 3)
+ * @param {number} t 0..1
+ * @returns {number[]} 单位法线
+ */
+function slerpNormal(a, b, t) {
+  const d = Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+  const ang = Math.acos(d)
+  const s = Math.sin(ang)
+  if (s < 1e-5) {
+    if (d > 0) return [a[0], a[1], a[2]]
+    return t < 0.5 ? [a[0], a[1], a[2]] : [b[0], b[1], b[2]]
+  }
+  const w1 = Math.sin((1 - t) * ang) / s
+  const w2 = Math.sin(t * ang) / s
+  let x = a[0] * w1 + b[0] * w2
+  let y = a[1] * w1 + b[1] * w2
+  let z = a[2] * w1 + b[2] * w2
+  const l = Math.hypot(x, y, z) || 1
+  return [x / l, y / l, z / l]
 }
 
 /**
@@ -865,15 +1143,14 @@ function findBandAt(frames, t) {
 
 /**
  * 蒙皮用骨架帧: 在每条子分支的贴合高度处, 往父分支里插入两圈截面环
- * (t_attach ± 1.15×子枝半径)。这样分叉窗口的高度约等于子枝直径,
+ * (t_attach ± 1.15×洞口半高)。这样分叉窗口的高度约等于交线椭圆的轴向跨度,
  * 桥接环紧贴树枝基部, 不会因为父枝环带过高被拉成大片斜鳍 (视觉上像树枝被拉偏)。
  * 只影响蒙皮取样, 不改骨架图本身。
  *
  * 三个细节决定"分叉看起来正不正常":
- *   ① 加密位置用**弧长**折成 t: epsT = 1.15·r_child / 父枝总弧长。1.15 是半个窗口
- *      (窗口高度 = 2·epsT·总长 ≈ 2.3·子枝半径 ≈ 1.15·子枝直径), 略大于子枝直径,
- *      给领口和肩部留出过渡余量; 用弧长而不是节点序号, 保证粗细不同的父枝上窗口
- *      物理高度一致。
+ *   ① 加密位置用**弧长**折成 t: epsT = 1.15·halfA / 父枝总弧长。halfA 来自 filletGeom
+ *      (交线椭圆沿父枝轴向的半宽, 已含圆角与 1/cosβ 拉长), 不再固定 1.15×子枝半径;
+ *      用弧长而不是节点序号, 保证粗细不同的父枝上窗口物理高度一致。
  *   ② 带内的原骨架帧必须删掉: 否则 attach 的 t 可能落在加密带的一侧, 窗口整体偏向
  *      树枝根部的上方/下方, 桥接就会被拉出一大片斜三角。
  *   ③ 加密带太薄 (hi-lo < 0.0015) 时强行撑到 0.0015: 否则可能落在两条环之间连
@@ -899,14 +1176,27 @@ function buildSkinFrames(branch, branchList) {
     const child = branchList[childIdx]
     if (!child) continue
     const t = childAttachT(child, branch)
-    const r = childBaseRadius(child)
-    // 把"1.15 倍子枝半径"的物理距离折成 t 方向的长度; 0.0015 是 t 上的最小可分辨量,
-    // 防止总弧长很大时 epsT 小到浮点无法与相邻帧区分。
-    const epsT = Math.max(0.0015, (r * 1.15) / total)
+    // 洞口半高 = 交线椭圆沿父枝轴向的半宽 (含圆角), 见 filletGeom。
+    // 早期版本固定用 1.15×子枝半径, 粗斜枝上洞口比真实交线短, 领口被挤成褶子。
+    const parentFrame = sampleSkinFrame(branch.frames, t)
+    const n = child.frames[0].pos.clone().sub(parentFrame.pos)
+    n.addScaledVector(parentFrame.dir, -n.dot(parentFrame.dir))
+    if (n.lengthSq() < 1e-12) n.copy(child.frames[0].dir)
+    n.normalize()
+    const g = filletGeom(child, parentFrame, n)
+    // 把物理半宽折成 t 方向的长度; 0.0015 是 t 上的最小可分辨量,
+    // 防止总弧长很大时 epsT 小到浮点无法与相邻帧区分。0.3 上限避免单根枝把父枝环
+    // 全部加密 (斜插的细枝上 halfA 会随 1/cosβ 变大)。
+    const epsT = Math.min(0.3, Math.max(0.0015, (g.halfA * 1.15) / total))
     // 有父枝的分支, 基部 t=0 附近已经被"基部桥接"占用, 加密带整体向内让一点 (0.002),
     // 避免与父枝给它开的窗口抢同一圈环。
-    let lo = Math.max(isChildOfSomething ? 0.002 : 0, t - epsT)
-    let hi = Math.min(0.998, t + epsT)
+    const loFloor = isChildOfSomething ? 0.002 : 0
+    // 洞口必须**以贴合点为中心**: 父枝够长时就是 ±epsT; 贴近父枝两端时按可用长度
+    // 对称收缩 (而不是只夹住一端)。只夹一端会把窗口整体推到贴合点一侧, 窗口中心与
+    // 子枝轴线错开, 桥接面被拉成斜鳍 —— selftest 的"分叉窗口轴向对中"就是查这个。
+    const half = Math.min(epsT, Math.max(0.00075, Math.min(t - loFloor, 0.998 - t)))
+    let lo = Math.max(loFloor, t - half)
+    let hi = Math.min(0.998, t + half)
     if (hi - lo < 0.0015) hi = Math.min(0.998, lo + 0.0015)
     cuts.push(lo, hi)
   }
@@ -955,16 +1245,13 @@ function buildSkinFrames(branch, branchList) {
  *   ② 为每条分支规划周向分段数 M 与每个子枝的切孔窗口 (planBranchWindows);
  *   ③ 按蒙皮帧生成全部截面环, 每圈 M+1 个顶点 (最后一个为 UV 接缝复制顶点);
  *   ④ 沿环带铺侧壁三角面, 遇到窗口格就跳过 (洞口由 ⑤ 补上);
- *   ⑤ 每个窗口: 取 rim -> 插中间领口环 -> 两段 zipper 接到子枝 ring0;
+ *   ⑤ 每个窗口: 取 rim -> 插 3 圈倒角 (圆弧剖面 + 法线球面插值) -> 四段 zipper 接到子枝 root ring;
  *   ⑥ 端盖: 只有"无父枝"的树干/主根封底, 所有分支的末梢封顶。
  *
- * 肩部权重 (shoulder0/shoulder1) 的含义: 子枝前两圈环的截面方向不是直接用自身 dir,
- * 而是在"父枝表面法线"和"子枝自身生长方向"之间插值:
- *   - shoulder0 默认 0.7 → 第 0 圈方向 = 70% 子枝自身方向 + 30% 父枝表面法线。
- *     若 0.7 取到 0 会变成"完全贴父枝表面", 第 0 圈被子枝半径一撑就扁成椭圆,
- *     树枝根部看起来像被压扁; 保留大部分自身方向才保住根部圆度。
- *   - shoulder1 默认 1.0 → 第 1 圈已经完全回到自身方向, 之后照常扫掠。
- *   两圈之间的过渡让分叉"先贴平父枝再抬出", 而不是一圈斜截面直接怼出尖角。
+ * 分叉倒角 (2026-12) 与肩部权重的关系: 子枝根环先沿自身轴抬出父枝表面 (baseLift),
+ * 再用 rim -> 3 圈倒角 -> 根环的圆弧剖面接上, 两端分别与父枝表面、子枝侧壁相切。
+ * 因此第 0 圈默认 shoulder0 = 1 (截面垂直于子枝轴), 不再借"掰向父枝切平面"来假装贴合;
+ * 肩部权重仍保留, 只是默认不再启用 (老观感可显式传 shoulder0=0.7)。
  *
  * @param {object} skeleton finalizeBarkSkeleton 之后的骨架 (含 branches/nodes/edges)
  * @param {{barkDetail?:number, validate?:boolean, shoulder0?:number, shoulder1?:number,
@@ -980,8 +1267,8 @@ function buildSkinFrames(branch, branchList) {
 export function buildBarkSkin(skeleton, opts = {}) {
   const barkDetail = opts.barkDetail === undefined ? 1 : opts.barkDetail
   // 肩部权重: 0 = 完全贴父枝表面法线, 1 = 完全回到子枝自身方向。
-  // 第 0 圈太大时树枝根部会被压扁, 所以默认保留一部分"自身方向"。
-  const shoulder0 = opts.shoulder0 === undefined ? 0.7 : clamp01(opts.shoulder0)
+  // 有倒角时根环已经抬离表面, 默认 1 (不掰), 让根环严格垂直于子枝轴; 调低只用于老观感。
+  const shoulder0 = opts.shoulder0 === undefined ? 1 : clamp01(opts.shoulder0)
   const shoulder1 = opts.shoulder1 === undefined ? 1.0 : clamp01(opts.shoulder1)
   const branchList = skeleton.branches
   // 蒙皮帧 = 骨架帧 + 子分支贴合处的局部加密环 (让分叉切口高度≈子枝直径)
@@ -1018,8 +1305,12 @@ export function buildBarkSkin(skeleton, opts = {}) {
     // 0 = 环的第 0 列 (side 方向), 逆时针增大。于是窗口列号 = azNorm/2π · M 可直接算出,
     // 与生成顶点时用的 angle = (j/M)·2π 完全同一套角度基准 —— 两侧必须共用 basis
     // (见 buildRingBases 的说明), 否则窗口会开偏。
-    // 父枝在该方位的表面法线: 用于子枝肩部 (第 0 圈贴父枝切平面, 再平滑转回自身方向)
+    // 父枝在该方位的表面法线: 用于分叉圆角 (根环抬升方位 / 倒角起点的切平面)
     const surfaceNormal = basis.side.clone().multiplyScalar(Math.cos(az)).addScaledVector(basis.up, Math.sin(az)).normalize()
+    // 分叉圆角几何: 洞口尺寸 (halfC/halfA) 与根环抬升量 (baseLift)。
+    // 这里用贴合环自己的帧 (而不是骨架帧) 计算, 因为窗口切的是蒙皮环;
+    // 与 buildSkinFrames 里的粗算同源同公式, 只是帧更精确 (加密后的帧)。
+    const fg = filletGeom(branch, frame, surfaceNormal)
     attachOf.set(branch.index, {
       parentBranch: parent.index,
       band,
@@ -1027,6 +1318,12 @@ export function buildBarkSkin(skeleton, opts = {}) {
       azimuth: azNorm,
       surfaceNormal,
       childRadius: childBaseRadius(branch),
+      // 洞口周向半径 (交线椭圆在周向上的半宽): 规划窗口列数 K 用它, 不再用裸的 childRadius。
+      windowRadius: fg.halfC,
+      // 洞口轴向半宽: 只做统计/校验, 环带高度已在 buildSkinFrames 里按同一公式加密过。
+      windowHalfLen: fg.halfA,
+      filletRadius: fg.fillet,
+      baseLift: fg.baseLift,
     })
   }
 
@@ -1106,9 +1403,19 @@ export function buildBarkSkin(skeleton, opts = {}) {
       const basis = bases[branch.index][i]
       let side = basis.side
       let up = basis.up
+      // 分叉圆角: 子枝第 0 圈沿自身轴向抬出父枝表面 (baseLift), 环心离表面就有
+      // 约 1.15×圆角半径的真实高度 —— 倒角才有地方鼓出来, 不再和洞口 rim 挤在同一平面上
+      // (那是"袖口"观感的根因)。抬升量按到第 1 圈的距离钳制, 保证环序不被越过。
+      let fpos = f.pos
+      if (attach && i === 0 && attach.baseLift > 0) {
+        const nextGap = frames.length > 1 ? f.pos.distanceTo(frames[1].pos) : attach.baseLift
+        const lift = Math.min(attach.baseLift, 0.45 * nextGap)
+        if (lift > 1e-6) fpos = f.pos.clone().addScaledVector(f.dir, lift)
+      }
       if (attach && i <= 1) {
-        // 第 0 圈: 在父枝表面法线与子枝方向之间混合 (默认 70% 自身方向 + 30% 表面),
-        // 保留根部圆度; 第 1 圈: 继续过渡回自身生长方向。
+        // 肩部 (兼容开关): 0.7 = 第 0 圈 70% 自身方向 + 30% 父枝表面, 让根部贴平父枝。
+        // 有倒角时默认 shoulder0 = 1 (完全不掰), 因为根环已被抬离表面, 再掰向切平面
+        // 会把圆截面压斜, 倒角起点跟着偏; 只有关掉倒角或需要老观感时才调低。
         const w = i === 0 ? shoulder0 : shoulder1
         // n = lerp(父枝表面法线, 子枝方向, w): w 越大越靠"子枝自身方向"。
         const n = attach.surfaceNormal.clone().lerp(f.dir, w)
@@ -1151,9 +1458,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
         const ny = side.y * ca * squashX + up.y * sa * squashZ
         const nz = side.z * ca * squashX + up.z * sa * squashZ
         const nl = Math.hypot(nx, ny, nz) || 1
-        const px = f.pos.x + side.x * ca * rr * squashX + up.x * sa * rr * squashZ
-        const py = f.pos.y + side.y * ca * rr * squashX + up.y * sa * rr * squashZ
-        const pz = f.pos.z + side.z * ca * rr * squashX + up.z * sa * rr * squashZ
+        const px = fpos.x + side.x * ca * rr * squashX + up.x * sa * rr * squashZ
+        const py = fpos.y + side.y * ca * rr * squashX + up.y * sa * rr * squashZ
+        const pz = fpos.z + side.z * ca * rr * squashX + up.z * sa * rr * squashZ
         let cr = color.r
         let cg = color.g
         let cb = color.b
@@ -1231,11 +1538,17 @@ export function buildBarkSkin(skeleton, opts = {}) {
 
   /* ---------- 5. 分叉节点: 显式环桥接 (窗口边缘环 <-> 子分支根部环) ---------- */
   // 这是整条管线唯一的"缝合"环节: 洞口已在 ④ 留出, 这里把 rim 与子枝 ring0 接上。
-  // 每个窗口产生 1 条桥接带 (bridgeStrips) 与两段 zipper 的三角形 (bridgeTriangles);
+  // 每个窗口产生 1 条桥接带 (bridgeStrips) 与圆角 + zipper 的三角形 (bridgeTriangles);
   // bridgeFailed 收集"环缺失"这种不该发生的不一致, 交给 stats 暴露 —— 不静默吞掉。
   let bridgeStrips = 0
   let bridgeTriangles = 0
   const bridgeFailed = []
+  // 分叉质量: 倒角相邻圈的最大法线跳变 (度) 与最小有符号抬升 (负 = 陷进父枝表面)。
+  // 两者都不是拓扑硬伤, 但直接决定"看起来是不是长出来的", 所以逐分叉累计后进 stats。
+  // maxVisibleJumpDeg 只统计露在外面的子午线 (rim 法线与根环法线夹角 < 120°):
+  // 山谷外侧的倒角埋在父枝实体里, 那里法线必然转 180°, 不该算进观感指标。
+  // maxSag/minSag = 倒角点偏离弦线的最大/最小比例 (0 = 斜切, 0.1~0.5 = 正常圆角)。
+  const junctionMetrics = { maxJumpDeg: 0, maxVisibleJumpDeg: 0, minBulge: 0, maxSag: 0, minSag: Infinity }
   for (const branch of branchList) {
     const p = plan.get(branch.index)
     for (const w of p.windows) {
@@ -1272,16 +1585,19 @@ export function buildBarkSkin(skeleton, opts = {}) {
       // 旋转子环, 让接缝落在最近的位置 (避免桥接面绕一圈)
       const offset = bestRotation(acc, rim, B, childM)
       const B2 = B.slice(offset).concat(B.slice(0, offset))
-      // 细化洞口: 在窗口 rim 与子枝 ring0 之间插一圈中间领口环, 再分两段 stitch。
-      // 原来直接 stitch 会产生跨越大半个洞口的狭长三角面 (斜鳍), 细分后三角面更均匀,
-      // 边界仍是原来的 rim/child 环, 拓扑保持 2-manifold。
-      // 领口环的顶点数: 至少 24 (小洞口也要有足够细分, 否则一层里就出现长条面),
-      // 且不少于 rim / 子环的顶点数 —— 取较大者让两段 zipper 的单步跨度接近,
-      // 不会出现"第一段很粗、第二段很细"的密度跳变。
-      const collarCount = Math.max(24, rim.length, B2.length)
-      const collar = buildCollarLoop(acc, rim, B2, collarCount)
-      bridgeTriangles += stitchLoops(acc, rim, collar, (u, v) => distanceBetween(acc, u, v))
-      bridgeTriangles += stitchLoops(acc, collar, B2, (u, v) => distanceBetween(acc, u, v))
+      // 倒角: rim -> 3 圈圆弧剖面 -> 子枝根环, 共 4 段 zipper。
+      // 每圈至少 12 个点 (小洞口也要够密, 否则单带里就出现长条面), 且不少于
+      // rim/子环顶点数 —— 取较大者让各段 zipper 的单步跨度接近, 不会出现
+      // "第一段很粗、最后一段很细"的密度跳变。细枝上不硬抬到 24: 那会让面数翻倍。
+      const filletCount = Math.max(12, rim.length, B2.length)
+      const childAxis = branchList[w.child].frames[0].dir
+      const loops = buildFilletLoops(acc, rim, B2, filletCount, childAxis, junctionMetrics)
+      let prev = rim
+      for (const loop of loops) {
+        bridgeTriangles += stitchLoops(acc, prev, loop, (u, v) => distanceBetween(acc, u, v))
+        prev = loop
+      }
+      bridgeTriangles += stitchLoops(acc, prev, B2, (u, v) => distanceBetween(acc, u, v))
       bridgeStrips++
     }
   }
@@ -1348,6 +1664,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
   if (seamPairs.length) geometry.userData.seamPairs = seamPairs
   // stats 字段含义 (与 speedtreeBark 同名同义, 便于 UI 用同一套展示):
   //   bridgeStrips/bridgeTriangles  桥接带数与桥接三角形数 (分叉缝合的工作量);
+  //   filletLoops                   每处倒角的中间环数 (0 = 没开倒角);
+  //   junctionMaxNormalJumpDeg      所有分叉倒角里相邻两圈的最大法线夹角 (越小光照越连续);
+  //   junctionMinBulge              倒角点相对 rim 切平面的最小有符号抬升 (归一化, 负 = 凹槽);
   //   caps                          端盖数 (= 1 个树干底 + 每根分支 1 个梢部封口);
   //   expectedWindows/plannedWindows/failedWindows  应开/已开/未开的分叉窗口数;
   //   radialByBranch                每根分支最终采用的周向面数 (排查"参数没生效"用);
@@ -1358,6 +1677,12 @@ export function buildBarkSkin(skeleton, opts = {}) {
     skeletonEdges: skeleton.edges.length,
     bridgeStrips,
     bridgeTriangles,
+    filletLoops: FILLET_LOOPS,
+    junctionMaxNormalJumpDeg: junctionMetrics.maxJumpDeg,
+    junctionVisibleJumpDeg: junctionMetrics.maxVisibleJumpDeg,
+    junctionMinBulge: junctionMetrics.minBulge,
+    junctionSag: junctionMetrics.minSag === Infinity
+      ? 0 : { min: junctionMetrics.minSag, max: junctionMetrics.maxSag },
     caps,
     expectedWindows,
     plannedWindows,
@@ -1374,12 +1699,30 @@ export function buildBarkSkin(skeleton, opts = {}) {
     // 缺窗口时拓扑通常也会报 boundary, 但显式置 ok=false 能把"哪一步失败"区分开。
     validation.failedWindows = stats.failedWindows
     if (stats.failedWindows > 0) validation.ok = false
+    // 分叉质量 (非拓扑判据): 只报告不置 ok=false —— 洞口被容量压缩时法线跳变会变大,
+    // 但几何仍然合法; 交给上层/自检按阈值判断"够不够一体化"。
+    validation.junction = {
+      loops: FILLET_LOOPS,
+      maxNormalJumpDeg: stats.junctionMaxNormalJumpDeg,
+      visibleJumpDeg: stats.junctionVisibleJumpDeg,
+      minBulge: stats.junctionMinBulge,
+      sag: stats.junctionSag,
+    }
     stats.validation = validation
   }
   // 失败一定发声: 这个警告在开发期能直接定位是"容量不够"还是"环缺失"。
   if (stats.failedWindows > 0) {
     console.warn('[FastTree] 骨架蒙皮有子分支未完成窗口桥接:', stats.failedWindows,
       `(expected ${expectedWindows}, planned ${plannedWindows}, bridgeErrors ${bridgeFailed.length})`)
+  }
+  // 分叉圆角质量告警: 露在外面的子午线上法线跳变 >35°, 或倒角退化成斜切
+// (sag < 0.05, 观感回到"袖口") / 鼓过头 (sag > 0.6, 相邻子午线有自交风险) 时提示。
+  if (junctionMetrics.maxVisibleJumpDeg > 35
+    || (junctionMetrics.minSag !== Infinity && (junctionMetrics.minSag < 0.05 || junctionMetrics.maxSag > 0.6))) {
+    console.warn('[FastTree] 分叉圆角质量不足:',
+      `可见法线跳变 ${junctionMetrics.maxVisibleJumpDeg.toFixed(1)}°`,
+      `倒角弧高 ${junctionMetrics.minSag.toFixed(3)}~${junctionMetrics.maxSag.toFixed(3)} 弦长`,
+      '(检查该父枝的窗口容量 / radialCap)')
   }
   // debug 里带着完整的 plan / attachOf / skinFrames (可能上万帧), 只在显式 opts.debug 时构建,
   // 且不要把它序列化进导出文件 —— 它只用于调试面板与离线诊断。
