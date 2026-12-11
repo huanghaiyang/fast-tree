@@ -106,6 +106,8 @@ const geo = r.barkGeometry
 const pos = geo.attributes.position.array
 const nor = geo.attributes.normal ? geo.attributes.normal.array : null
 const uvA = geo.attributes.uv ? geo.attributes.uv.array : null
+// 顶点色: 和 app 里一样参与漫反射 (只有 --nocolor 时忽略), 用来验证"接触阴影/顶点色"这类改动
+const colA = !flag('nocolor') && geo.attributes.color ? geo.attributes.color.array : null
 const idx = geo.index ? geo.index.array : null
 const triCount = idx ? idx.length / 3 : pos.length / 9
 
@@ -310,6 +312,11 @@ for (let t = 0; t < triCount; t++) {
         cr = c[0]
         cg = c[1]
         cb = c[2]
+        if (colA) {
+          cr *= colA[i0 * 3] * w0 + colA[i1 * 3] * w1 + colA[i2 * 3] * w2
+          cg *= colA[i0 * 3 + 1] * w0 + colA[i1 * 3 + 1] * w1 + colA[i2 * 3 + 1] * w2
+          cb *= colA[i0 * 3 + 2] * w0 + colA[i1 * 3 + 2] * w1 + colA[i2 * 3 + 2] * w2
+        }
       }
       // 线框: 靠近三角形边时压暗
       if (useNotch) {

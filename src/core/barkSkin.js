@@ -1627,7 +1627,12 @@ function buildSkinFrames(branch, branchList, opts = {}) {
   // 却让随机重树的面数超预算 (+25%), 已撤掉。
     }
   }
-  if (!cuts.length) return frames
+  // ---- 树干基部 (板根 / 外扩) 的竖向加密: 试过, 撤掉 ----
+  // 设想是"外扩区只有 3~5 圈, 翼板的竖轮廓被压成平直三棱板"; 实测在基部补 8 圈后
+  // 与不补几乎逐像素相同 (.shots/up30-nodense.png vs .shots/uq30-dense.png, 裁图
+  // .shots/ur-base-ab2.png) —— 翼板的"尖"来自 radiusModifier 的 cos^2.5 窄瓣本身,
+  // 不是竖向采样不够。留着只会白发三角, 所以整段删掉。
+  if (!cuts.length && !innerTs.length) return frames
   const ts = []
   for (let i = 0; i < n; i++) {
     const t = frames[i].t
@@ -2045,6 +2050,8 @@ export function buildBarkSkin(skeleton, opts = {}) {
   if (unionMode) {
     let unionMoved = 0
     let unionJunctions = 0
+    // 接触阴影默认关闭: 顶点密度不够, 压出来的是一块脏斑而不是暗影 (见 .shots/ux12-ao3.png); 调好再开。
+    const aoOn = process.env.FT_AO === '1'
     for (const [childIdx, at] of attachOf) {
       unionJunctions++
       const child = branchList[childIdx]
@@ -2101,6 +2108,40 @@ export function buildBarkSkin(skeleton, opts = {}) {
           acc.normal[vi * 3] /= nl
           acc.normal[vi * 3 + 1] /= nl
           acc.normal[vi * 3 + 2] /= nl
+          // 交线处的接触阴影 (顶点色): 并集没有倒角面, 两条实体的交线在**明暗**上是一条硬边界。
+          // 在交线周围把顶点色压暗一段 (父枝侧按到子枝轴线的距离, 子枝侧按离枝根的距离),
+          // 视线里就是一圈自然的"腋窝暗影", 交线不再是刀切一样的分界。
+          if (aoOn) {
+            const aow = Math.max(0, 1 - perp / (rc * 1.7))
+            const k = 1 - 0.2 * aow * aow * axialFade
+            acc.color[vi * 3] *= k
+            acc.color[vi * 3 + 1] *= k
+            acc.color[vi * 3 + 2] *= k
+          }
+        }
+      }
+      // 子枝侧的同一圈暗影: 沿子枝轴向衰减, 离开枝根约 2.6×半径就完全消失。
+      if (aoOn) {
+        const CR = rings[child.index]
+        const CM = ringM[child.index]
+        if (CR && CM) {
+          for (let k = 0; k < CR.length; k++) {
+            let dAx = 0
+            for (let j = 0; j < CM; j++) {
+              const vi = CR[k] + j
+              dAx += (acc.position[vi * 3] - B.x) * axX + (acc.position[vi * 3 + 1] - B.y) * axY + (acc.position[vi * 3 + 2] - B.z) * axZ
+              }
+            dAx /= CM
+            if (dAx > rc * 1.3) break
+            const q = Math.max(0, 1 - Math.max(0, dAx) / (rc * 0.9))
+            const kk = 1 - 0.2 * q * q
+            for (let j = 0; j < CM; j++) {
+              const vi = CR[k] + j
+              acc.color[vi * 3] *= kk
+              acc.color[vi * 3 + 1] *= kk
+              acc.color[vi * 3 + 2] *= kk
+            }
+          }
         }
       }
     }
@@ -2445,6 +2486,10 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
+
+
 
 
 
