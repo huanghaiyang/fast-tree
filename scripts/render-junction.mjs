@@ -105,6 +105,7 @@ const r = buildTree(params)
 const geo = r.barkGeometry
 const pos = geo.attributes.position.array
 const nor = geo.attributes.normal ? geo.attributes.normal.array : null
+const uvA = geo.attributes.uv ? geo.attributes.uv.array : null
 const idx = geo.index ? geo.index.array : null
 const triCount = idx ? idx.length / 3 : pos.length / 9
 
@@ -290,7 +291,17 @@ for (let t = 0; t < triCount; t++) {
       }
 
       let cr, cg, cb
-      if (mode === 'normal') {
+      if (mode === 'uv' && uvA) {
+        // UV 棋盘: 直接把 uv 当米用, 每 0.25 m 一格。格子在屏幕上明显被拉长/压扁的地方
+        // 就是贴图被拉伸的地方 —— 这是"贴图拉伸"唯一能一眼看出来的渲染方式。
+        const uu = uvA[i0 * 2] * w0 + uvA[i1 * 2] * w1 + uvA[i2 * 2] * w2
+        const vv = uvA[i0 * 2 + 1] * w0 + uvA[i1 * 2 + 1] * w1 + uvA[i2 * 2 + 1] * w2
+        const ck = (Math.floor(uu / 0.25) + Math.floor(vv / 0.25)) & 1
+        const sh = 0.55 + 0.45 * Math.max(0, dot(n, lightKey))
+        cr = (ck ? 0.92 : 0.32) * sh
+        cg = (ck ? 0.80 : 0.26) * sh
+        cb = (ck ? 0.62 : 0.20) * sh
+      } else if (mode === 'normal') {
         cr = 0.5 + 0.5 * n.x
         cg = 0.5 + 0.5 * n.y
         cb = 0.5 + 0.5 * n.z
