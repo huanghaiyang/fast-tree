@@ -1100,6 +1100,45 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
  * @param {Array<object>} branchList 分支表 (取 frames[0] 的位置与半径)
  * @returns {number} 参与松弛的顶点数 (0 = 没有分叉)
  */
+/**
+ * 把 UV 缝两侧两个副本的法线取球面中点写回 (2026-12 第六轮)。
+ *
+ * 为什么需要: 每圈第 0 列与第 Mf 列是同一位置的两个顶点 (只差 uv.x), 生成时法线是
+ * 同一个解析径向向量, 完全一致。但 smoothJunctionNormals 是**按顶点下标**沿网格边
+ * 做邻接松弛的 —— 两个副本各自连的是缝两侧不同的面, 两轮下来就分叉了: 实测 2392 组
+ * 缝对里 1429 组差 >5°, 平均 29.4°, 最大 144.7°。渲染上每根枝条沿长度方向都会出现
+ * 一条笔直的纵向折痕 (跨缝法线不连续是硬边, 几何本身没缝)。
+ *
+ * 用球面中点而不是算术平均: 夹角接近 180° 时算术平均会退化到接近零向量, slerp
+ * 在两向量反向时会稳定退化为取其中一个 (见 slerpNormal 的 s < 1e-5 分支)。
+ *
+ * @param {GeoAcc} acc 顶点累加器 (就地改 normal)
+ * @param {Array<[number, number]>} pairs 缝顶点对 [复制顶点, 原顶点]
+ */
+function syncSeamNormals(acc, pairs) {
+  if (!pairs || !pairs.length) return
+  const N = acc.normal
+  let merged = 0
+  for (let i = 0; i < pairs.length; i++) {
+    const a = pairs[i][0]
+    const b = pairs[i][1]
+    const an = [N[a * 3], N[a * 3 + 1], N[a * 3 + 2]]
+    const bn = [N[b * 3], N[b * 3 + 1], N[b * 3 + 2]]
+    const dot = Math.max(-1, Math.min(1, an[0] * bn[0] + an[1] * bn[1] + an[2] * bn[2]))
+    const ang = Math.acos(dot) * 180 / Math.PI
+    if (ang < 0.05) continue
+    const m = slerpNormal(an, bn, 0.5)
+    N[a * 3] = m[0]
+    N[a * 3 + 1] = m[1]
+    N[a * 3 + 2] = m[2]
+    N[b * 3] = m[0]
+    N[b * 3 + 1] = m[1]
+    N[b * 3 + 2] = m[2]
+    merged++
+  }
+  return merged
+}
+
 function smoothJunctionNormals(acc, ranges, branchList) {
   if (!ranges || !ranges.length || !branchList) return 0
   const P = acc.position
@@ -2110,6 +2149,14 @@ export function buildBarkSkin(skeleton, opts = {}) {
   // 缝是**法线**的。这里不再猜哪一套更对, 直接对分叉邻域做一次"按位置合并 + 邻接松弛":
   // 同一个位置上的所有副本取平均, 再沿网格边做两轮加权平均, 折线被摊成一段连续过渡。
   smoothJunctionNormals(acc, junctionRanges, branchList)
+
+  // ---- UV 缝两侧法线对齐 (2026-12 第六轮) ----
+  // 每圈的第 0 列和第 Mf 列是同一个位置的两个副本 (只差 uv.x), 位置/解析法线本来
+  // 完全一样。但上面的光滑化是**按顶点下标**沿网格边做的: 两个副本各自连的是不同
+  // 的那一侧面, 两轮松弛下来就分叉了 —— 实测 2392 组缝对里 1429 组差 >5°,
+  // 平均 29.4°、最大 144.7°。渲染上这就是沿每根枝条长度方向那条笔直的纵向折痕。
+  // 这里在最后把每对缝顶点的法线取平均写回, 保证跨缝 C0 连续 (位置本来就连续)。
+  syncSeamNormals(acc, seamPairs)
 
   const geometry = acc.build()
   // 接缝顶点对 (复制顶点 -> 原顶点): 渲染用 UV 缝, 拓扑校验时焊回
