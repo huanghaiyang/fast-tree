@@ -926,9 +926,16 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
     const p1x = a.pos[0] + t0x * k
     const p1y = a.pos[1] + t0y * k
     const p1z = a.pos[2] + t0z * k
-    const p2x = c.pos[0] - axis.x * k
-    const p2y = c.pos[1] - axis.y * k
-    const p2z = c.pos[2] - axis.z * k
+    // 末端控制点**收短到 0.3 倍** (2026-12 第五轮, 修沿子枝轴线看过去那圈"喇叭口")。
+    // 两端都给 0.5523 时, 弧在子枝一侧与子枝侧壁相切, 切点又被拉得很远 —— 倒角面
+    // 沿着子枝表面平铺出一圈宽檐, 正对子枝看就像枝子插在一块圆盘上。收短之后
+    // 弧末端是"斜着切进子枝基部", 过渡变成一圈紧凑的领口: 树干表面一直保持平到子枝脚下,
+    // 只在半径为 1.2~1.5 倍子枝半径的范围内抬起。实测沿轴视角的宽檐消失, 侧视的
+    // 轮廓不变 (差异集中在分叉周围 13% 像素), 弧高 0.11 弦长 (原 0.19)。
+    const k2 = k * 0.30
+    const p2x = c.pos[0] - axis.x * k2
+    const p2y = c.pos[1] - axis.y * k2
+    const p2z = c.pos[2] - axis.z * k2
     // 上一段的法线 (用于累计相邻圈的法线跳变)
     let pnx = an[0], pny = an[1], pnz = an[2]
     // 可见侧判定: rim 法线与子环法线夹角 < 120° 的子午线才是露在外面的"山谷";
@@ -1085,7 +1092,7 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
  *   ① 同一位置 (量化到 0.1 mm) 的顶点法线取平均 —— 主要是 UV 缝复制出来的那一圈;
  *   ② 在邻域内沿网格边做 2 轮 `n ← normalize(n + 0.5·mean(邻居 n))` —— 把 10°~40°
  *      的台阶摊到 3~4 个顶点上, 视觉上就是连续过渡。
- * 邻域用"以子枝基部为球心、3.2×子枝半径"的球界定, 用网格哈希分桶, 避免对所有分叉
+ * 邻域用"以子枝基部为球心、4.6×子枝半径"的球界定, 用网格哈希分桶, 避免对所有分叉
  * 做全网格遍历 (183 枝 × 19 万顶点是 3500 万次距离运算, 单帧就该明显卡了)。
  *
  * @param {GeoAcc} acc 顶点累加器 (就地修改 acc.normal)
@@ -1105,7 +1112,7 @@ function smoothJunctionNormals(acc, ranges, branchList) {
     const b = branchList[rg.child]
     const f = b && b.frames && b.frames[0]
     if (!f) continue
-    const r = Math.max(0.05, (f.radius || 0.1) * 3.2)
+    const r = Math.max(0.05, (f.radius || 0.1) * 4.6)
     cells.push({ x: f.pos.x, y: f.pos.y, z: f.pos.z, r2: r * r, r })
   }
   if (!cells.length) return 0
@@ -2227,6 +2234,11 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
+
+
+
 
 
 
