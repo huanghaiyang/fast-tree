@@ -912,7 +912,12 @@ export function createBarkMaterial(params, sharedUniforms) {
     roughness: p.roughness,
     metalness: p.metalness,
     vertexColors: true,
-    side: THREE.FrontSide,
+    // 单蒙皮的分叉倒角带在"腋窝"处会向内翻进父枝体内：从分叉下方或
+    // 侧下方以掠射角看过去，肉眼看得到的那一小片正是它的背面。若开
+    // 背面剔除，这片会在洞口边沿留下一条 1~2 px 的暗缝/透光，看起来
+    // 像"没缝上"。树干本身闭合，双面不会露出内壁；深度测试已经挡掉
+    // 绝大多数背向片，实际填充率代价只落在腋窝那一小片。
+    side: THREE.DoubleSide,
   })
   mat.userData.kind = 'bark'
   mat.userData.uniforms = perMaterialUniforms(params, false)

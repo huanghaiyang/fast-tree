@@ -1074,6 +1074,127 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
 }
 
 /**
+ * 分叉邻域的**法线**松弛: 按位置合并重复顶点 + 沿网格边做加权平均。
+ *
+ * 为什么需要: 几何上倒角带与父枝是同一张面 (验证 boundary = 0), 但法线来自三处
+ * 互不相干的算法 (父枝管子的径向法线 / 洞口边沿沿用父枝法线 / 带内按三角形重算)。
+ * 三种法线在洞口那一圈撞在一起, 差值 10°~40°, 侧光下就是一道硬折线 —— 用户说的
+ * "洞口沿上一道细缝/暗线"。折线不是缝, 是法线不连续。
+ *
+ * 做法只有两步, 都很便宜:
+ *   ① 同一位置 (量化到 0.1 mm) 的顶点法线取平均 —— 主要是 UV 缝复制出来的那一圈;
+ *   ② 在邻域内沿网格边做 2 轮 `n ← normalize(n + 0.5·mean(邻居 n))` —— 把 10°~40°
+ *      的台阶摊到 3~4 个顶点上, 视觉上就是连续过渡。
+ * 邻域用"以子枝基部为球心、3.2×子枝半径"的球界定, 用网格哈希分桶, 避免对所有分叉
+ * 做全网格遍历 (183 枝 × 19 万顶点是 3500 万次距离运算, 单帧就该明显卡了)。
+ *
+ * @param {GeoAcc} acc 顶点累加器 (就地修改 acc.normal)
+ * @param {Array<object>} ranges 分叉区间表 (每项含 child)
+ * @param {Array<object>} branchList 分支表 (取 frames[0] 的位置与半径)
+ * @returns {number} 参与松弛的顶点数 (0 = 没有分叉)
+ */
+function smoothJunctionNormals(acc, ranges, branchList) {
+  if (!ranges || !ranges.length || !branchList) return 0
+  const P = acc.position
+  const N = acc.normal
+  const I = acc.index
+  const nv = acc.vertexCount
+  // ① 收集球心与半径
+  const cells = []
+  for (const rg of ranges) {
+    const b = branchList[rg.child]
+    const f = b && b.frames && b.frames[0]
+    if (!f) continue
+    const r = Math.max(0.05, (f.radius || 0.1) * 3.2)
+    cells.push({ x: f.pos.x, y: f.pos.y, z: f.pos.z, r2: r * r, r })
+  }
+  if (!cells.length) return 0
+  // ② 网格哈希: 桶边长取最大半径, 每个球最多落进 2×2×2 个桶
+  const gs = cells.reduce((m, c) => Math.max(m, c.r), 0.1)
+  const buckets = new Map()
+  const keyOf = (ix, iy, iz) => `${ix},${iy},${iz}`
+  for (const c of cells) {
+    const x0 = Math.floor((c.x - c.r) / gs), x1 = Math.floor((c.x + c.r) / gs)
+    const y0 = Math.floor((c.y - c.r) / gs), y1 = Math.floor((c.y + c.r) / gs)
+    const z0 = Math.floor((c.z - c.r) / gs), z1 = Math.floor((c.z + c.r) / gs)
+    for (let ix = x0; ix <= x1; ix++) {
+      for (let iy = y0; iy <= y1; iy++) {
+        for (let iz = z0; iz <= z1; iz++) {
+          const k = keyOf(ix, iy, iz)
+          let arr = buckets.get(k)
+          if (!arr) buckets.set(k, (arr = []))
+          arr.push(c)
+        }
+      }
+    }
+  }
+  const inside = (v) => {
+    const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2]
+    const arr = buckets.get(keyOf(Math.floor(x / gs), Math.floor(y / gs), Math.floor(z / gs)))
+    if (!arr) return false
+    for (const c of arr) {
+      const dx = x - c.x, dy = y - c.y, dz = z - c.z
+      if (dx * dx + dy * dy + dz * dz <= c.r2) return true
+    }
+    return false
+  }
+  const mark = new Uint8Array(nv)
+  let count = 0
+  for (let v = 0; v < nv; v++) if (inside(v)) { mark[v] = 1; count++ }
+  if (!count) return 0
+  // ③ 同位置合并 (0.1 mm 量化): UV 缝处复制的顶点取平均, 否则缝两侧光照仍然不同
+  {
+    const grid = new Map()
+    for (let v = 0; v < nv; v++) {
+      if (!mark[v]) continue
+      const k = `${Math.round(P[v * 3] * 1e4)},${Math.round(P[v * 3 + 1] * 1e4)},${Math.round(P[v * 3 + 2] * 1e4)}`
+      let a = grid.get(k)
+      if (!a) grid.set(k, (a = []))
+      a.push(v)
+    }
+    for (const a of grid.values()) {
+      if (a.length < 2) continue
+      let sx = 0, sy = 0, sz = 0
+      for (const v of a) { sx += N[v * 3]; sy += N[v * 3 + 1]; sz += N[v * 3 + 2] }
+      const l = Math.hypot(sx, sy, sz)
+      if (l < 1e-9) continue
+      sx /= l; sy /= l; sz /= l
+      for (const v of a) { N[v * 3] = sx; N[v * 3 + 1] = sy; N[v * 3 + 2] = sz }
+    }
+  }
+  // ④ 邻接表 (只保留两端都在邻域内的边, 避免把松弛扩散到整根树干)
+  const nbr = new Map()
+  const addEdge = (a, b) => {
+    let la = nbr.get(a)
+    if (!la) nbr.set(a, (la = []))
+    la.push(b)
+    let lb = nbr.get(b)
+    if (!lb) nbr.set(b, (lb = []))
+    lb.push(a)
+  }
+  for (let k = 0; k < I.length; k += 3) {
+    const a = I[k], b = I[k + 1], c = I[k + 2]
+    if (!mark[a] && !mark[b] && !mark[c]) continue
+    if (mark[a] && mark[b]) addEdge(a, b)
+    if (mark[b] && mark[c]) addEdge(b, c)
+    if (mark[c] && mark[a]) addEdge(c, a)
+  }
+  // ⑤ 两轮加权平均 (λ=0.5): 一轮就能把台阶摊开, 两轮足够且不会把带子的圆角抹平
+  const tmp = new Float32Array(N.length)
+  for (let it = 0; it < 2; it++) {
+    tmp.set(N)
+    for (const [v, list] of nbr) {
+      let sx = N[v * 3], sy = N[v * 3 + 1], sz = N[v * 3 + 2]
+      for (const u of list) { sx += tmp[u * 3] * 0.5; sy += tmp[u * 3 + 1] * 0.5; sz += tmp[u * 3 + 2] * 0.5 }
+      const l = Math.hypot(sx, sy, sz)
+      if (l < 1e-9) continue
+      N[v * 3] = sx / l; N[v * 3 + 1] = sy / l; N[v * 3 + 2] = sz / l
+    }
+  }
+  return count
+}
+
+/**
  * 闭合环的质心 (位置平均值)。倒角配对的方位角基准点: rim 与子环各自算,
  * 两者在空间上几乎重合 (子环在洞口正上方), 所以"同方位"配对是良定义的。
  *
@@ -1967,6 +2088,16 @@ export function buildBarkSkin(skeleton, opts = {}) {
       caps++
     }
   }
+
+  // ---- 分叉邻域的法线松弛 (2026-12, 修洞口沿上的"细缝/硬折线") ----
+  // 位置是连续的 (validation.boundary = 0), 但法线在三处互不相干地生成:
+  //   ① 父枝本体: 管子的径向法线 (整段按 frame 算好写死的);
+  //   ② 洞口边沿: 那几个顶点**同时**属于父枝环和倒角带, 法线却只按父枝算;
+  //   ③ 倒角带内部: 本轮改成"按相邻三角形面积加权重算"。
+  // 三套法线在洞口那一圈相遇, 差 10°~40° 就是侧光下那道硬折线 —— 几何没缝,
+  // 缝是**法线**的。这里不再猜哪一套更对, 直接对分叉邻域做一次"按位置合并 + 邻接松弛":
+  // 同一个位置上的所有副本取平均, 再沿网格边做两轮加权平均, 折线被摊成一段连续过渡。
+  smoothJunctionNormals(acc, junctionRanges, branchList)
 
   const geometry = acc.build()
   // 接缝顶点对 (复制顶点 -> 原顶点): 渲染用 UV 缝, 拓扑校验时焊回
