@@ -2049,8 +2049,8 @@ export function buildBarkSkin(skeleton, opts = {}) {
       const B = cf.pos
       const axX = cf.dir.x, axY = cf.dir.y, axZ = cf.dir.z
       const rc = Math.max(1e-4, cf.radius)
-      const Rinf = rc * 2.0
-      const hMax = rc * 0.30
+      const Rinf = rc * 1.9
+      const hMax = rc * 0.16
       const R2 = Rinf * Rinf
       const par = branchList[at.parentBranch]
       const R = rings[par.index]
@@ -2114,6 +2114,13 @@ export function buildBarkSkin(skeleton, opts = {}) {
   let bridgeTriangles = 0
   // 调试: 每个分叉倒角带的顶点区间 (只在 opts.debug 时导出, 见 stats.junctionRanges)
   const junctionRanges = []
+  // 实心并集模式没有倒角带, 但**一样需要**分叉邻域的法线松弛:
+  // 父枝是"管子径向法线", 子枝是另一套径向法线, 两套在交线处相交 -> 一条硬折痕。
+  // 这里把每个分叉的子枝登记进去, 后面那一步会以子枝基部为球心做按位置合并 + 邻接松弛,
+  // 把交线两侧的法线摊成连续过渡 (位置本来就在两个实体的重叠处, 不需要改)。
+  if (unionMode) {
+    for (const [ci] of attachOf) junctionRanges.push({ child: ci, union: true })
+  }
   const bridgeFailed = []
   // 分叉质量: 倒角相邻圈的最大法线跳变 (度) 与最小有符号抬升 (负 = 陷进父枝表面)。
   // 两者都不是拓扑硬伤, 但直接决定"看起来是不是长出来的", 所以逐分叉累计后进 stats。
@@ -2292,6 +2299,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
   // 三套法线在洞口那一圈相遇, 差 10°~40° 就是侧光下那道硬折线 —— 几何没缝,
   // 缝是**法线**的。这里不再猜哪一套更对, 直接对分叉邻域做一次"按位置合并 + 邻接松弛":
   // 同一个位置上的所有副本取平均, 再沿网格边做两轮加权平均, 折线被摊成一段连续过渡。
+  // 实心并集: 没有倒角带, 但**一样需要**分叉邻域的法线松弛 (见上面 junctionRanges 的说明)。
+  // 试过再叠一层"位置圆角" (受限拉普拉斯), 效果是交线处的黑孔 —— 两个实体的表面一互相
+  // 吸就露出中间的空隙, 所以位置不动, 只把法线摊平。
   smoothJunctionNormals(acc, junctionRanges, branchList)
 
   // ---- UV 缝两侧法线对齐 (2026-12 第六轮) ----
