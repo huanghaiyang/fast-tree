@@ -356,18 +356,22 @@ export function validateSkin(geometry, branches, opts = {}) {
       ) / 6
     }
   }
+  // expectedComponents: skin 管线要求整棵树是**单一**闭合流形 (1);
+  // 实心并集管线是"每根枝各自闭合、互相插入", 期望分量数 = 分支数, 由调用方传入。
+  const expectedComponents = opts.expectedComponents === undefined ? 1 : opts.expectedComponents
   return {
     ...topo,
     skeletonBranches: coverage.skeletonBranches,
     skinnedBranches: coverage.skinnedBranches,
     missingBranches: coverage.missing,
     volume,
+    expectedComponents,
     // 五项全过才算通过 (口径见文件头): 封闭 + 边流形 + 点流形 + 单连通 + 无漏枝。
-    // 注意 components === 1 是 **skin 管线**的期望; speedtree 管线自己另判 (期望 = 分支数)。
+    // 注意 components 的期望值随管线不同 (skin=1, union=分支数), 见 expectedComponents。
     ok: topo.boundary === 0 &&
       topo.nonManifold === 0 &&
       topo.nonManifoldVertices === 0 &&
-      topo.components === 1 &&
+      topo.components === expectedComponents &&
       coverage.missing.length === 0,
   }
 }

@@ -1551,7 +1551,7 @@ function findBandAt(frames, t) {
  * @param {Array<object>} branchList 全部分支 (用 childAttachT/childBaseRadius 查子枝)
  * @returns {Array<object>} 加密后的帧序列 (按 t 升序; 未涉及分叉的分支原样返回)
  */
-function buildSkinFrames(branch, branchList) {
+function buildSkinFrames(branch, branchList, opts = {}) {
   const frames = branch.frames
   const n = frames.length
   if (!branch.children || !branch.children.length || n < 2) return frames
@@ -1586,7 +1586,7 @@ function buildSkinFrames(branch, branchList) {
     // 本来就该埋在父枝实体里。所以这里把洞口半高压到 2.5×子枝半径 (约 1.1 倍直径),
     // 多出来的交线交给倒角面自身去贴 —— 宁可有一道浅棱, 也不要折叠。
     const rChild0 = child.frames[0].radius
-    const halfPhys = Math.max(1.2 * rChild0, Math.min(g.halfA * 1.15, 2.2 * rChild0))
+    const halfPhys = Math.max(1.2 * rChild0, Math.min(g.halfA * 1.15, (opts.widen ? 3.0 : 2.2) * rChild0))
     const epsT = Math.min(0.3, Math.max(0.0015, halfPhys / total))
     // 有父枝的分支, 基部 t=0 附近已经被"基部桥接"占用, 加密带整体向内让一点 (0.002),
     // 避免与父枝给它开的窗口抢同一圈环。
@@ -1614,7 +1614,7 @@ function buildSkinFrames(branch, branchList) {
     {
       const physHalf = 0.5 * (hi - lo) * total
       const step = Math.max(1e-4, 1.1 * rChild0)
-      const rows = Math.min(11, 2 * Math.max(1, Math.ceil(physHalf / step)) + 1)
+      const rows = Math.min(opts.widen ? 25 : 11, 2 * Math.max(1, Math.ceil(physHalf / step)) + 1)
       const realStep = (hi - lo) / rows
       for (let i = 1; i < rows; i++) {
         const tIn = tAttach + (i - rows / 2) * realStep
@@ -1693,8 +1693,70 @@ export function buildBarkSkin(skeleton, opts = {}) {
   const shoulder0 = opts.shoulder0 === undefined ? 1 : clamp01(opts.shoulder0)
   const shoulder1 = opts.shoulder1 === undefined ? 1.0 : clamp01(opts.shoulder1)
   const branchList = skeleton.branches
+  const unionModeEarly = opts.union === true || process.env.FT_UNION === '1'
   // 蒙皮帧 = 骨架帧 + 子分支贴合处的局部加密环 (让分叉切口高度≈子枝直径)
-  const skinFrames = branchList.map((b) => buildSkinFrames(b, branchList))
+  // 注意 slice(): 并集模式要在前面 unshift "埋根环"、改写头几圈的半径/位置,
+  // 若直接改 buildSkinFrames 返回的数组, 当它原样返回 b.frames 时就会污染骨架本身
+  // (同一次构建里再建一遍蒙皮, 环序会重复叠加)。数组复制一层即可, 帧对象都是替换而不是就地改。
+  const skinFrames = branchList.map((b) => buildSkinFrames(b, branchList, { widen: unionModeEarly }).slice())
+  // ---- 实心并集模式的"埋根" (见 ② 里的说明) ----
+  // 不开洞就没有桥接, 子枝的根部环就成了**敞口**; 敞口正好贴在父枝表面上时会看进去。
+  // 这里在子枝前面补一圈"插进父枝内部"的环 (沿自身轴反向退 2.4 倍半径, 半径相同),
+  // 把它埋进父枝实体里 —— 敞口在实体内部, 不透明材质下完全看不见。
+  if (unionModeEarly) {
+    for (const b of branchList) {
+      if (b.parent === null || b.parent === undefined) continue
+      const fs = skinFrames[b.index]
+      if (!fs || !fs.length) continue
+      const f0 = fs[0]
+      const rc0 = Math.max(1e-4, f0.radius)
+      const plug = {
+        pos: f0.pos.clone().addScaledVector(f0.dir, -rc0 * 2.4),
+        dir: f0.dir.clone(),
+        radius: rc0 * 1.0,
+        t: f0.t,
+        roll: f0.roll,
+        profileRoll: f0.profileRoll,
+      }
+      fs.unshift(plug)
+      // 根部外扩 (flare): 让子枝在离开父枝的头 1.6 倍半径内逐渐"长粗"——
+      // 于是子枝侧壁与父枝肩部隆起是**相切**地接上的, 而不是硬生生插进去留下一条
+      // 生硬的交线 (纯并集最难看的就是这条交线, 视觉上像"粘上去的").
+      let run = 0
+      const flareLen = rc0 * 1.6
+      // 第 0 圈整体往里挪一点 (不是放大): 让它的整个圆周都落进父枝实体,
+      // 露出来的只有"从父枝表面钻出来"的那一段, 不再有一圈圆鼓鼓的"指头肚".
+      fs[1] = { ...fs[1], pos: fs[1].pos.clone().addScaledVector(fs[1].dir, -rc0 * 0.7) }
+      for (let i = 2; i < fs.length; i++) {
+        run += fs[i].pos.distanceTo(fs[i - 1].pos)
+        if (run >= flareLen) break
+        const q = 1 - run / flareLen
+        fs[i] = { ...fs[i], radius: fs[i].radius * (1 + 0.55 * q * q) }
+      }
+      // 根部细分: 骨架帧在枝根附近可能只有 1~2 圈 (间距 0.3~0.5 m), 于是"从父枝里
+      // 钻出来"这一小段只有一条又长又斜的锥面, 看上去就是个圆鼓鼓的指头肚。
+      // 把第 1→2 圈之间加密, 让这段过渡有足够的行数去弯。
+      if (fs.length >= 3) {
+        const a = fs[1]
+        const b = fs[2]
+        const seg = a.pos.distanceTo(b.pos)
+        const nSub = Math.max(1, Math.min(8, Math.ceil(seg / (rc0 * 0.35))))
+        const mids = []
+        for (let k = 1; k < nSub; k++) {
+          const u = k / nSub
+          mids.push({
+            pos: a.pos.clone().lerp(b.pos, u),
+            dir: a.dir.clone().lerp(b.dir, u).normalize(),
+            radius: a.radius + (b.radius - a.radius) * u,
+            t: a.t + (b.t - a.t) * u,
+            roll: a.roll === undefined ? a.roll : a.roll + ((b.roll === undefined ? a.roll : b.roll) - a.roll) * u,
+            profileRoll: a.profileRoll,
+          })
+        }
+        if (mids.length) fs.splice(2, 0, ...mids)
+      }
+    }
+  }
   const bases = skinFrames.map((frames) => buildRingBases(frames))
 
   /* ---------- 1. 骨架子分支 -> 父骨架边的贴合信息 (段 / 方位角) ---------- */
@@ -1763,10 +1825,21 @@ export function buildBarkSkin(skeleton, opts = {}) {
     const planBranch = { ...branch, frames: skinFrames[branch.index] }
     plan.set(branch.index, planBranchWindows(planBranch, branch.children, attachOf, barkDetail))
   }
+  // ---- 实心并集模式 (实验, 2026-12 第八轮): 不开洞、不桥接, 只把父枝表面"顶起来" ----
+  // 为什么试这个: 洞口 + 倒角带这条路线已经走到边际收益为零的地方 —— 带子要同时满足
+  // "洞口一圈与父枝相切"和"最后一圈落在埋进父枝的子枝根环上", 在洞口长边的两端必然自交,
+  // 折出来的部分一片露在剪影上是"薄刃", 一片翻回去是"针孔/台阶", 七个轮次的参数都只是
+  // 在两种缺陷之间换来换去。而枝干真实的分叉根本不是一个"洞加一圈领口", 是**两根管子
+  // 融在一起**: 树干表面在子枝脚下鼓起来一个肩, 子枝直接从肩里长出去。
+  // 做法: ① 规划阶段把窗口清空 (= 父枝壳保持完整闭合); ② 生成完环之后, 把父枝表面在
+  // 子枝轴线附近沿径向顶出去一个平滑的鼓包 (距离衰减用 (1-x²)², 一阶二阶都连续)。
+  // 代价: 子枝根环埋在父枝实体里, 两张面互相穿模 —— 都是不透明实体, 看不出来。
+  const unionMode = unionModeEarly
+  if (unionMode) for (const p of plan.values()) p.windows.length = 0
   // 每个子分支都应该切到一个窗口 (树干没有父分支); 统计缺口, 失败时如实报告
   // expectedWindows 的口径 = 所有分支的 children 数之和 = "应开的窗口总数";
   // plannedWindows = 实际规划出来的窗口数; 两者之差就是没接上的分叉数。
-  const expectedWindows = branchList.reduce((s, b) => s + b.children.length, 0)
+  const expectedWindows = unionMode ? 0 : branchList.reduce((s, b) => s + b.children.length, 0)
   let plannedWindows = 0
   for (const p of plan.values()) plannedWindows += p.windows.length
   const missingWindows = Math.max(0, expectedWindows - plannedWindows)
@@ -1834,7 +1907,7 @@ export function buildBarkSkin(skeleton, opts = {}) {
       // 约 1.15×圆角半径的真实高度 —— 倒角才有地方鼓出来, 不再和洞口 rim 挤在同一平面上
       // (那是"袖口"观感的根因)。抬升量按到第 1 圈的距离钳制, 保证环序不被越过。
       let fpos = f.pos
-      if (attach && i === 0 && attach.baseLift > 0) {
+      if (attach && i === 0 && !unionMode && attach.baseLift > 0) {
         const nextGap = frames.length > 1 ? f.pos.distanceTo(frames[1].pos) : attach.baseLift
         const lift = Math.min(attach.baseLift, 0.45 * nextGap)
         if (lift > 1e-6) fpos = f.pos.clone().addScaledVector(f.dir, lift)
@@ -1960,6 +2033,76 @@ export function buildBarkSkin(skeleton, opts = {}) {
         acc.tri(a0 + j, a0 + j2, b0 + j2)
         acc.tri(a0 + j, b0 + j2, b0 + j)
       }
+    }
+  }
+
+  // ---- 实心并集模式: 父枝表面的"肩部隆起" (见 ② 里的说明) ----
+  // 对每个分叉, 把父枝环上**离子枝轴线足够近**的顶点沿"离开轴线"的方向顶出去一个
+  // 平滑鼓包; 法线顺带按 δ 对 perp 的导数倾斜, 否则鼓包边上会出现一圈假的高光折线。
+  if (unionMode) {
+    let unionMoved = 0
+    let unionJunctions = 0
+    for (const [childIdx, at] of attachOf) {
+      unionJunctions++
+      const child = branchList[childIdx]
+      const cf = child.frames[0]
+      const B = cf.pos
+      const axX = cf.dir.x, axY = cf.dir.y, axZ = cf.dir.z
+      const rc = Math.max(1e-4, cf.radius)
+      const Rinf = rc * 2.0
+      const hMax = rc * 0.30
+      const R2 = Rinf * Rinf
+      const par = branchList[at.parentBranch]
+      const R = rings[par.index]
+      const M = ringM[par.index]
+      for (let k = 0; k < R.length; k++) {
+        for (let j = 0; j < M; j++) {
+          const vi = R[k] + j
+          const vx = acc.position[vi * 3]
+          const vy = acc.position[vi * 3 + 1]
+          const vz = acc.position[vi * 3 + 2]
+          const wx = vx - B.x
+          const wy = vy - B.y
+          const wz = vz - B.z
+          const axial = wx * axX + wy * axY + wz * axZ
+          const rx = wx - axX * axial
+          const ry = wy - axY * axial
+          const rz = wz - axZ * axial
+          const perp = Math.hypot(rx, ry, rz)
+          if (perp < 1e-6 || perp > Rinf) continue
+          // 沿轴线方向也要衰减, 否则鼓包会顺着父枝拉成一条长棱
+          const axialFade = Math.max(0, 1 - (axial / (rc * 3.0)) * (axial / (rc * 3.0)))
+          if (axialFade <= 0) continue
+          const x = perp / Rinf
+          const x2 = x * x
+          const w = (1 - x2) * (1 - x2) * axialFade
+          const delta = hMax * w
+          unionMoved++
+          // 沿**父枝自身的径向法线**鼓出去 (不沿"离开子枝轴线"的方向: 子枝轴线附近
+          // 那个方向会退化, 一万个顶点挤在一个点上摊开, 就是一整片假平面)
+          const n0x = acc.normal[vi * 3]
+          const n0y = acc.normal[vi * 3 + 1]
+          const n0z = acc.normal[vi * 3 + 2]
+          acc.position[vi * 3] = vx + n0x * delta
+          acc.position[vi * 3 + 1] = vy + n0y * delta
+          acc.position[vi * 3 + 2] = vz + n0z * delta
+          // 法线倾斜: dδ/dperp = hMax · d/dperp[(1-x²)²] · axialFade
+          const dW = -4 * hMax * x * (1 - x2) * axialFade / Rinf
+          const ux = perp > 1e-9 ? rx / perp : 0
+          const uy = perp > 1e-9 ? ry / perp : 0
+          const uz = perp > 1e-9 ? rz / perp : 0
+          acc.normal[vi * 3] += ux * dW * 2.2
+          acc.normal[vi * 3 + 1] += uy * dW * 2.2
+          acc.normal[vi * 3 + 2] += uz * dW * 2.2
+          const nl = Math.hypot(acc.normal[vi * 3], acc.normal[vi * 3 + 1], acc.normal[vi * 3 + 2]) || 1
+          acc.normal[vi * 3] /= nl
+          acc.normal[vi * 3 + 1] /= nl
+          acc.normal[vi * 3 + 2] /= nl
+        }
+      }
+    }
+    if (process.env.FT_UNION_DEBUG === '1') {
+      console.log('[FastTree] union 肩部: junctions', unionJunctions, 'moved', unionMoved)
     }
   }
 
@@ -2101,8 +2244,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
     const grow = r.grow || [0, 1]
     const slot = branch.slot
     const last = frames.length - 1
-    // 基部: 只有整棵树的根(=树干)需要封底; 其他分支基部都桥接到父枝
-    if (branch.parent === null || branch.parent === undefined) {
+    // 基部: 树干封底; 并集模式下每条子枝的"埋根环"也要封底 (整圈埋在父枝实体里,
+    // 封上之后每条分支都是独立闭合流形, boundary = 0)
+    if (branch.parent === null || branch.parent === undefined || unionMode) {
       const f = frames[0]
       // 封底中心点: 法线取 -dir (朝下/朝外), 颜色取基色。
       const ci = acc.vertex(
@@ -2195,7 +2339,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
   let validation = null
   if (opts.validate !== false) {
     // validateSkin 会自动从 userData.seamPairs 取 UV 缝配对, 所以这里不需要显式传 weldPairs。
-    validation = validateSkin(geometry, branchList)
+    validation = validateSkin(geometry, branchList,
+      // 并集模式: 每根枝是各自闭合的实体, 期望分量数 = 分支数 (不是 1)
+      unionMode ? { expectedComponents: branchList.length } : {})
     // 两个判据都要看: 拓扑 (boundary/nonManifold/components/missing) + 窗口是否全部接上。
     // 缺窗口时拓扑通常也会报 boundary, 但显式置 ok=false 能把"哪一步失败"区分开。
     validation.failedWindows = stats.failedWindows
@@ -2286,6 +2432,7 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
 
 
 

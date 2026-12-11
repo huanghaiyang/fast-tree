@@ -1930,9 +1930,13 @@ export function buildTree(params, options = {}) {
   // 0.8 是经验上限: 再大子枝开口会接近父枝周长的一半, 桥接环带被拉成"斜鳍";
   // 再小则粗枝被压细, 树干上出现"突然收腰"的假感。
   const radiusClamp = enforceChildBranchRadii(barkSkeleton, 0.8)
-  // 两条蒙皮管线可选: 'skin'(默认, 分叉切孔+环桥接的 2-manifold 蒙皮) 或
-  // 'speedtree'(SpeedTree 式的逐枝管体, 视觉更"工业", 但拓扑不同)。UI 上可切换对比。
-  const skinMode = P.bark && P.bark.pipeline === 'speedtree' ? 'speedtree' : 'skin'
+  // 三条蒙皮管线可选: 'union'(默认, 实心并集: 不开洞, 父枝肩部隆起 + 子枝根部埋入并封底),
+  // 'skin'(分叉切孔 + 环桥接的单一 2-manifold 蒙皮) 或 'speedtree'(逐枝管体)。
+  // 观感差别全在分叉处: skin 的倒角带在粗枝大角度的洞口长边会自交, 露出"薄刃/台阶";
+  // union 从结构上没有洞口, 因此没有薄刃, 代价是每根枝各自一个闭合分量。
+  const skinMode = P.bark && P.bark.pipeline === 'speedtree'
+    ? 'speedtree'
+    : (P.bark && P.bark.pipeline === 'union' ? 'union' : 'skin')
   const skin = skinMode === 'speedtree'
     ? buildSpeedtreeBark(barkSkeleton, {
       barkDetail: (P.lod && P.lod.barkDetail) || 1,
@@ -1941,6 +1945,8 @@ export function buildTree(params, options = {}) {
     : buildBarkSkin(barkSkeleton, {
       barkDetail: (P.lod && P.lod.barkDetail) || 1,
       validate: options.validate !== false,
+      // 'union' = 实心并集: 不开分叉窗口, 只把父枝肩部隆起, 子枝根部埋进父枝实体
+      union: skinMode === 'union',
       // 只有显式传 debug 时才记录分叉倒角带的顶点区间 (调试探针用, 生产路径零开销)
       debug: options.debug === true,
     })
