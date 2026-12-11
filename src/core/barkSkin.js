@@ -1701,8 +1701,13 @@ export function buildBarkSkin(skeleton, opts = {}) {
       azimuth: azNorm,
       surfaceNormal,
       childRadius: childBaseRadius(branch),
-      // 洞口周向半径 (交线椭圆在周向上的半宽): 规划窗口列数 K 用它, 不再用裸的 childRadius。
-      windowRadius: fg.halfC,
+      // 洞口周向半径 = **真实交线**的周向半宽, 不再按圆角外扩。
+      // 为什么改 (2026-12 第六轮): 原来用 fg.halfC (= rChild + 圆角, 再按斜插分解),
+      // 粗枝上会到 1.5×rChild, 于是 ratio 触到 0.92 上限、洞口张到 133° —— 倒角带要从
+      // 133° 的长条口收成一圈子枝根环, 只能往外翻, 沿子枝轴线看过去就是"枝子插在圆盘上"。
+      // 交线本身只需要 2·asin(rChild/rParent) (本例 ~79°); 留 15% 余量保证子枝根环
+      // 完整落在洞口内 (否则根环会骑在没删的壳面上)。圆角该由**倒角带**吃, 不该靠扩洞。
+      windowRadius: fg.rChild * 1.15,
       // 洞口轴向半宽: 只做统计/校验, 环带高度已在 buildSkinFrames 里按同一公式加密过。
       windowHalfLen: fg.halfA,
       filletRadius: fg.fillet,
