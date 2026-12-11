@@ -53,6 +53,25 @@ import { validateSkin } from './meshTopology.js'
 
 const TAU = Math.PI * 2
 
+// 调试开关的安全读取: 浏览器 (Vite) 里**没有 process 对象**, 直接写 process.env 的开关
+// 会在运行时抛 "ReferenceError: process is not defined" 并让整棵树建不出来。
+// 这里统一走 ENV: Node/脚本里读 process.env (selftest / render-junction 仍在用),
+// 浏览器里读 globalThis.FT_ENV (需要时在控制台设 window.FT_ENV = { FT_AO: '1' }),
+// 都没有就给空对象 —— 开关一律视为关闭。
+const ENV = (() => {
+  try {
+    if (typeof process !== 'undefined' && process && process.env) return process.env
+  } catch {
+    /* 浏览器: 没有 process, 忽略 */
+  }
+  try {
+    if (typeof globalThis !== 'undefined' && globalThis.FT_ENV) return globalThis.FT_ENV
+  } catch {
+    /* 忽略 */
+  }
+  return {}
+})()
+
 /**
  * 分叉倒角的中间环数量 (rim 与子枝根环之间)。
  *
@@ -1703,7 +1722,7 @@ export function buildBarkSkin(skeleton, opts = {}) {
   const shoulder0 = opts.shoulder0 === undefined ? 1 : clamp01(opts.shoulder0)
   const shoulder1 = opts.shoulder1 === undefined ? 1.0 : clamp01(opts.shoulder1)
   const branchList = skeleton.branches
-  const unionModeEarly = opts.union === true || process.env.FT_UNION === '1'
+  const unionModeEarly = opts.union === true || ENV.FT_UNION === '1'
   // 蒙皮帧 = 骨架帧 + 子分支贴合处的局部加密环 (让分叉切口高度≈子枝直径)
   // 注意 slice(): 并集模式要在前面 unshift "埋根环"、改写头几圈的半径/位置,
   // 若直接改 buildSkinFrames 返回的数组, 当它原样返回 b.frames 时就会污染骨架本身
@@ -2051,7 +2070,7 @@ export function buildBarkSkin(skeleton, opts = {}) {
     let unionMoved = 0
     let unionJunctions = 0
     // 接触阴影默认关闭: 顶点密度不够, 压出来的是一块脏斑而不是暗影 (见 .shots/ux12-ao3.png); 调好再开。
-    const aoOn = process.env.FT_AO === '1'
+    const aoOn = ENV.FT_AO === '1'
     for (const [childIdx, at] of attachOf) {
       unionJunctions++
       const child = branchList[childIdx]
@@ -2145,7 +2164,7 @@ export function buildBarkSkin(skeleton, opts = {}) {
         }
       }
     }
-    if (process.env.FT_UNION_DEBUG === '1') {
+    if (ENV.FT_UNION_DEBUG === '1') {
       console.log('[FastTree] union 肩部: junctions', unionJunctions, 'moved', unionMoved)
     }
   }
@@ -2486,6 +2505,7 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
 
 
 
