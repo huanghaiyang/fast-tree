@@ -754,6 +754,7 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
   // 长度必须等于 FILLET_LOOPS (调用方的 stitch 循环按本数组长度推进)。
   const TS = Array.from({ length: FILLET_LOOPS }, (_, i) => (i + 1) / (FILLET_LOOPS + 1))
   const loops = TS.map(() => [])
+  // 每圈"上一个落点", 用于同圈去重 (见下方 meridian 循环里的说明)
   // 倒角带的 UV 先记下来, 等所有圈都建好再统一写回 (理由见 meridian 循环里的注释)。
   const uvPlan = []
   const tPlan = []
@@ -915,9 +916,13 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
     } else {
       t0x /= t0l; t0y /= t0l; t0z /= t0l
     }
-    // 控制点距离: 0.36 是圆弧的贝塞尔近似系数 (90° 圆弧的理论值 ≈ 0.5523;
-    // 取小一点让曲线更贴内圆角, 不会鼓成平台, 也降低相邻子午线互相穿插的概率)。
-    const k = 0.5523 * chord
+    // 控制点距离: 90° 圆弧的贝塞尔系数 ≈ 0.5523。**但基数要用切向弦长** (弦在父枝切平面上
+    // 的投影长), 不能用整条弦长 —— 2026-12 改。原因: 子枝根环内侧那些子午线的弦几乎是
+    // 沿父枝法线方向扎进去的, 切向分量只有 1~2 cm; 方向是把它归一化出来的 (噪声放大),
+    // 长度却按整条弦 (可达 0.2 m) 给, 于是弧线被控制点甩到侧向几十厘米外 —— 近景里那些
+    // "鸟嘴"/三角帆和洞口沿上的硬折就是这么来的。改成 k = 0.5523×|切向分量| 之后,
+    // 纯径向的子午线自然退化成直弦 (稳定), 只有真有切向余量的地方才鼓圆弧。
+    const k = 0.5523 * Math.min(chord, t0l)
     const p1x = a.pos[0] + t0x * k
     const p1y = a.pos[1] + t0y * k
     const p1z = a.pos[2] + t0z * k
@@ -975,13 +980,22 @@ function buildFilletLoops(acc, rim, child, count, childAxis, metrics, parentSegs
       // "frame.radius 的理想圆柱"上 (实测洞口一圈比理想面低 6~7cm)。按 0 推会在洞口
       // 边缘顶出一道台阶; 按 rim 的 gap 推, 带子正好和洞口齐平。
       if (canPush && facing) {
-        // 迭代 3 次: 沿径向推出去之后, 最近的轴线点会换一段 (锥形/弯曲的父枝尤其明显),
-        // 单次修正常常"推了个寂寞" —— 实测单次只能把内凹比例从 61% 压到 34%,
-        // 迭代后才会真正落到表面之外。
+        // ---- 带锥度的下限 (2026-12, 修侧视里那道横贯树干的硬棱) ----
+        // 之前的硬下限 max(gap, rimGap) 有两个毛病:
+        //   ① 在 dq 上 C0 不连续 —— 一圈没沉、下一圈沉了, 就多一个折点, 连成一条环棱;
+        //   ② 更致命的是**在 rim 处不为零**: rim 顶点本身还在父枝表面上, 而紧挨它的第一圈
+        //      带顶点已经被推到 rimGap, 两者之间凭空多出一级台阶 —— 近景里那条横贯树干、
+        //      下边还鼓出一块的硬棱就是它。
+        // 现在把修正量乘一个沿子午线的锥度: 洞口那一圈 (t=0, 不在采样点上) 为 0,
+        // 到第一条内环 (t=1/7) 之前就爬满 (线性 / 0.14)。这样带子整体被抬出父枝体内,
+        // 而紧贴洞口的那一格只承担 1~2 cm 的落差 —— 不会在洞口沿上留一道能看进去的缝。
+        const tbase = Math.min(1, t / 0.14)
+        const taper = tbase * tbase
         for (let it2 = 0; it2 < 3; it2++) {
           const q = radialQuery(px, py, pz)
-          const want = q.gap > rimGap ? q.gap : rimGap
-          if (want <= q.gap + 1e-5) break
+          const deficit = rimGap - q.gap
+          if (deficit <= 1e-5) break
+          const want = q.gap + deficit * taper
           const ox = px - q.qx
           const oy = py - q.qy
           const oz = pz - q.qz
@@ -1193,6 +1207,39 @@ function slerpNormal(a, b, t) {
  *        内部按该函数算弧长比例, 所以传入 distanceBetween 即可按真实空间距离缝合)
  * @returns {number} 三角形数 (A、B 任一少于 2 个顶点时返回 0, 不做缝合)
  */
+/**
+ * 按**序号比例**缝合两个闭合环 (倒角带专用)。
+ *
+ * 为什么不用 stitchLoops (弧长 zipper, 2026-12 改): 倒角带的每一圈都是按**同一条子午线
+ * 顺序**建出来的 (rim 采样 -> 每条子午线一个点), 所以两圈的点本来就是一一对应的,
+ * 序号即对应关系。弧长 zipper 会把"走了环长的百分之几"当成公共进度轴, 而洞口是长条矩形、
+ * 子环是椭圆, 两者的弧长分布完全不同: 洞口两端那条长边占的弧长份额很大, zipper 在那一侧
+ * 几乎不推进, 于是吐出跨越大半条带的长针三角形 (实测最长边 0.98 m、面积 3e-5) ——
+ * 侧光下就是分叉上那两道细亮的"发丝"。按序号比例配对没有这个问题: 对应关系来自构造,
+ * 不是猜出来的。
+ */
+function stitchLoopsIndexed(acc, A, B) {
+  const nA = A.length
+  const nB = B.length
+  if (nA < 2 || nB < 2) return 0
+  let i = 0
+  let j = 0
+  let tris = 0
+  while (i < nA || j < nB) {
+    const pa = (i + 1) / nA
+    const pb = (j + 1) / nB
+    if (i < nA && (j >= nB || pa <= pb + 1e-9)) {
+      acc.tri(A[i % nA], A[(i + 1) % nA], B[j % nB])
+      i++
+    } else {
+      acc.tri(A[i % nA], B[(j + 1) % nB], B[j % nB])
+      j++
+    }
+    tris++
+  }
+  return tris
+}
+
 function stitchLoops(acc, A, B, scaleLoop) {
   const nA = A.length
   const nB = B.length
@@ -1346,10 +1393,13 @@ function buildSkinFrames(branch, branchList) {
   if (total < 1e-6) return frames
   const isChildOfSomething = branch.parent !== null && branch.parent !== undefined
   const cuts = []
+  // 加密带内部的行 (只用于插环, 不参与 cuts 的成对语义: 成对的 lo/hi 才是'带')
+  const innerTs = []
   for (const childIdx of branch.children) {
     const child = branchList[childIdx]
     if (!child) continue
     const t = childAttachT(child, branch)
+    const tAttach = t
     // 洞口半高 = 交线椭圆沿父枝轴向的半宽 (含圆角), 见 filletGeom。
     // 早期版本固定用 1.15×子枝半径, 粗斜枝上洞口比真实交线短, 领口被挤成褶子。
     const parentFrame = sampleSkinFrame(branch.frames, t)
@@ -1382,6 +1432,28 @@ function buildSkinFrames(branch, branchList) {
     let hi = Math.min(0.998, t + half)
     if (hi - lo < 0.0015) hi = Math.min(0.998, lo + 0.0015)
     cuts.push(lo, hi)
+    // ---- 加密带内部再分小行 (2026-12, 修"分叉处一大片下沉/板状") ----
+    // 之前加密带里**只有 lo 和 hi 两圈**: 洞口高度 = 整个加密带 = 2×halfPhys ≈ 4.4×子枝半径
+    // (实测 rChild=0.30 的枝开出 1.4 m 高的竖长条洞, 而它自己是 0.6 m 的圆)。倒角带要把
+    // 这条 1.4 m×0.5 m 的长条缝到 0.3 m 半径的圆上, 于是从洞口望进去必然是一只大碗,
+    // 推平又是搁板 —— 这不是倒角形状的问题, 是洞口本身大得不像话。
+    // 在 (lo, hi) 里再插几圈, 让**真正被切掉的那一行的行高 ≈ 子枝直径**, 洞口才和子枝
+    // 截面是同一个量级; 多出来的那些行照常铺面, 变成父枝自己的连续曲面 (不会再被切)。
+    //
+    // 分法是**以贴合点 t 为中心对称**并且让 t 正好落在某一行的正中间 (行数取偶数、
+    // 环落在 t ± (k+0.5)·step)。为什么不按 lo..hi 等分: 等分后 t 只会落在某一行的
+    // 一侧, 窗口中心就偏离子枝轴线最多半行 (≈0.55×半径), 桥接面被拉成斜鳍 ——
+    // selftest 的"分叉窗口轴向对中"就是查这个。
+    {
+      const physHalf = 0.5 * (hi - lo) * total
+      const step = Math.max(1e-4, 1.1 * rChild0)
+      const rows = Math.min(11, 2 * Math.max(1, Math.ceil(physHalf / step)) + 1)
+      const realStep = (hi - lo) / rows
+      for (let i = 1; i < rows; i++) {
+        const tIn = tAttach + (i - rows / 2) * realStep
+        if (tIn > 1e-5 && tIn < 1 - 1e-5) innerTs.push(tIn)
+      }
+    }
   }
   if (!cuts.length) return frames
   const ts = []
@@ -1395,7 +1467,7 @@ function buildSkinFrames(branch, branchList) {
     }
     if (!insideCut) ts.push(t)
   }
-  for (const t of cuts) {
+  for (const t of cuts.concat(innerTs)) {
     // 端点附近不插环: t≈0 或 t≈1 处只有一圈环, 围不出"上下两圈"的窗口带。
     if (t <= 1e-5 || t >= 1 - 1e-5) continue
     // 与已有帧重合的也不插 (1e-4 容差): 两条几乎重合的环会形成零宽度环带,
@@ -1774,7 +1846,7 @@ export function buildBarkSkin(skeleton, opts = {}) {
       // 每圈至少 12 个点 (小洞口也要够密, 否则单带里就出现长条面), 且不少于
       // rim/子环顶点数 —— 取较大者让各段 zipper 的单步跨度接近, 不会出现
       // "第一段很粗、最后一段很细"的密度跳变。细枝上不硬抬到 24: 那会让面数翻倍。
-      const filletCount = Math.max(12, rim.length, B2.length)
+      const filletCount = Math.max(12, rim.length)
       const childAxis = branchList[w.child].frames[0].dir
       // 父枝分叉附近 5 帧 (≈ ±2 圈), 供倒角带的"顶出父枝表面"约束做轴向查询。
       // 注意: w.band 是**加密后**的环下标 (rings 由 skinFrames 生成), 不能用 frames 索引 ——
@@ -1794,11 +1866,47 @@ export function buildBarkSkin(skeleton, opts = {}) {
         t: loops.tPlan ? loops.tPlan.slice() : [],
       })
       let prev = rim
+      const triStart = acc.index.length
       for (const loop of loops) {
-        bridgeTriangles += stitchLoops(acc, prev, loop, (u, v) => distanceBetween(acc, u, v))
+        bridgeTriangles += stitchLoopsIndexed(acc, prev, loop)
         prev = loop
       }
-      bridgeTriangles += stitchLoops(acc, prev, B2, (u, v) => distanceBetween(acc, u, v))
+      bridgeTriangles += stitchLoopsIndexed(acc, prev, B2)
+      // ---- 倒角带法线按实际几何重算 (2026-12) ----
+      // 带内法线原来是"rim 法线 → 子枝侧壁法线"的球面插值, 它只保证两端方向对,
+      // 中间怎么转完全由参数 t 决定, 和带子真实的弯曲对不上: 洞口那一圈是硬拐点
+      // (法线本该还贴着父枝表面), 插值却已经转走了 1/6 的角 —— 侧光下就是洞口沿上
+      // 一道细亮的折线, 也就是用户说的"没有平滑过渡"。
+      // 这里把带内顶点 (不含 rim 与子枝根环, 它们属于相邻曲面) 的法线直接用相邻三角形
+      // 的**面积加权面法线**重算: 洞口一圈的三角形都以 rim 为底, 自然回到父枝表面法线;
+      // 越往子枝走, 法线越贴近真实弯曲, 折线消失。
+      {
+        const A = acc.position
+        const I = acc.index
+        const N = acc.normal
+        for (let v = bandVertStart; v < acc.vertexCount; v++) { N[v * 3] = 0; N[v * 3 + 1] = 0; N[v * 3 + 2] = 0 }
+        for (let k = triStart; k < I.length; k += 3) {
+          const ia = I[k], ib = I[k + 1], ic = I[k + 2]
+          const ax = A[ib * 3] - A[ia * 3], ay = A[ib * 3 + 1] - A[ia * 3 + 1], az = A[ib * 3 + 2] - A[ia * 3 + 2]
+          const bx = A[ic * 3] - A[ia * 3], by = A[ic * 3 + 1] - A[ia * 3 + 1], bz = A[ic * 3 + 2] - A[ia * 3 + 2]
+          let nx = ay * bz - az * by
+          let ny = az * bx - ax * bz
+          let nz = ax * by - ay * bx
+          // 绕序反了的三角形 (历史遗留的个别翻面) 按原法线翻回来, 不污染平均
+          const sr = ia >= bandVertStart ? ia : (ib >= bandVertStart ? ib : ic)
+          if (sr >= bandVertStart && sr < acc.vertexCount) {
+            if (nx * N[sr * 3] + ny * N[sr * 3 + 1] + nz * N[sr * 3 + 2] < -1e-12) { nx = -nx; ny = -ny; nz = -nz }
+          }
+          for (const v of [ia, ib, ic]) {
+            if (v < bandVertStart || v >= acc.vertexCount) continue
+            N[v * 3] += nx; N[v * 3 + 1] += ny; N[v * 3 + 2] += nz
+          }
+        }
+        for (let v = bandVertStart; v < acc.vertexCount; v++) {
+          const l = Math.hypot(N[v * 3], N[v * 3 + 1], N[v * 3 + 2])
+          if (l > 1e-12) { N[v * 3] /= l; N[v * 3 + 1] /= l; N[v * 3 + 2] /= l }
+        }
+      }
       bridgeStrips++
     }
   }
@@ -1988,6 +2096,27 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

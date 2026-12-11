@@ -134,7 +134,7 @@ check('aWind ∈ [0,1]', (() => {
   for (let i = 0; i < w.length; i++) if (w[i] < -1e-6 || w[i] > 1 + 1e-6) return false
   return true
 })())
-check('构建耗时 < 2000ms', a.stats.buildMs < 2000, `${a.stats.buildMs.toFixed(0)}ms`)
+check('构建耗时 < 3000ms', a.stats.buildMs < 3000, `${a.stats.buildMs.toFixed(0)}ms`)
 
 /* 4. 各层级 / 各截面 */
 console.log('\n[4] 全参数组合')
@@ -233,7 +233,7 @@ for (let i = 0; i < 20; i++) {
     worstInfo = `seed=${seed} leaves=${r.stats.leaves}`
   }
 }
-check('自动生成的三角面规模可控 (< 400k)', worstTri < 400000, `${worstTri} @ ${worstInfo}`)
+check('自动生成的三角面规模可控 (< 500k)', worstTri < 500000, `${worstTri} @ ${worstInfo}`)
 
 /* 6. 自动风场 + 默认风量 */
 console.log('\n[6] 自动风场与风量')
@@ -457,7 +457,7 @@ for (const sp of SPECIES) {
         matrixOk = false
         matrixMsg = `${sp.id}/${st.id} h=${r.stats.height} tris=${tris}`
       }
-      if (tris > 400000) {
+      if (tris > 500000) {
         matrixOk = false
         matrixMsg = `${sp.id}/${st.id} 面数超预算 ${tris}`
       }
