@@ -1620,6 +1620,11 @@ function buildSkinFrames(branch, branchList, opts = {}) {
         const tIn = tAttach + (i - rows / 2) * realStep
         if (tIn > 1e-5 && tIn < 1 - 1e-5) innerTs.push(tIn)
       }
+      // 并集模式的加密带比一般的宽 (肩部隆起要铺到 ±3r), 如果带边和带内行距一刀切,
+      // 带边缘就会出现一圈"密度跳变"的横棱 —— 带内 0.35r、带外 0.3~0.5 m, 差一个量级。
+      // 这里在带外再按几何级数补几行 (1.6×, 1.6²× …), 让密度平滑地退回骨架原密度。
+      // 试过在加密带外侧按几何级数补几行, 让密度平滑退回原环距: 近景肉眼看不出差别,
+  // 却让随机重树的面数超预算 (+25%), 已撤掉。
     }
   }
   if (!cuts.length) return frames
@@ -1719,20 +1724,9 @@ export function buildBarkSkin(skeleton, opts = {}) {
         profileRoll: f0.profileRoll,
       }
       fs.unshift(plug)
-      // 根部外扩 (flare): 让子枝在离开父枝的头 1.6 倍半径内逐渐"长粗"——
-      // 于是子枝侧壁与父枝肩部隆起是**相切**地接上的, 而不是硬生生插进去留下一条
-      // 生硬的交线 (纯并集最难看的就是这条交线, 视觉上像"粘上去的").
-      let run = 0
-      const flareLen = rc0 * 1.6
       // 第 0 圈整体往里挪一点 (不是放大): 让它的整个圆周都落进父枝实体,
       // 露出来的只有"从父枝表面钻出来"的那一段, 不再有一圈圆鼓鼓的"指头肚".
       fs[1] = { ...fs[1], pos: fs[1].pos.clone().addScaledVector(fs[1].dir, -rc0 * 0.7) }
-      for (let i = 2; i < fs.length; i++) {
-        run += fs[i].pos.distanceTo(fs[i - 1].pos)
-        if (run >= flareLen) break
-        const q = 1 - run / flareLen
-        fs[i] = { ...fs[i], radius: fs[i].radius * (1 + 0.55 * q * q) }
-      }
       // 根部细分: 骨架帧在枝根附近可能只有 1~2 圈 (间距 0.3~0.5 m), 于是"从父枝里
       // 钻出来"这一小段只有一条又长又斜的锥面, 看上去就是个圆鼓鼓的指头肚。
       // 把第 1→2 圈之间加密, 让这段过渡有足够的行数去弯。
@@ -1755,6 +1749,8 @@ export function buildBarkSkin(skeleton, opts = {}) {
         }
         if (mids.length) fs.splice(2, 0, ...mids)
       }
+      // 根部外扩 (flare) 试过 1.85 倍与 1.32 倍两档, 都会让枝根变成"鼓槌", 视觉上更像
+      // 插上去的; 真正的凹圆角不是靠加粗子枝得到的。撤掉, 只保留细分 + 埋根。
     }
   }
   const bases = skinFrames.map((frames) => buildRingBases(frames))
@@ -1893,6 +1889,8 @@ export function buildBarkSkin(skeleton, opts = {}) {
     // 不能用 round + clamp(≥1): 半径 <16cm 的细枝会被强制包满整张贴图, 纹理横向被压缩
     // 5~10 倍, 树干与细枝的纹理比例对不上 ("细枝上贴图变小、接不上"的根因)。
     const uMeters = TAU * avgR * uvScaleU
+    // 每圈自己的周长: U 必须按**该圈真实周长**展开, 否则整根枝共用 avgR 的周长,
+    // 根粗尖细的枝在两端都会横向拉伸 (细端把整圈贴图挤进很小的周长 = 横向涂抹)。
 
     // arc = 从基部累计到当前帧的弧长 (米), 直接作为 v 坐标: U/V 都以米为单位,
     // 贴图在两个方向上密度一致, 不会被斜着拉伸。
@@ -1978,10 +1976,15 @@ export function buildBarkSkin(skeleton, opts = {}) {
           cg *= v
           cb *= v
         }
+        // U 必须按**这一圈的真实周长**展开, 而不是整根枝共用 avgR 的周长:
+        // 枝根粗、枝尖细, 共用 avgR 时细端会把整圈贴图挤进一个很小的周长 (横向涂抹),
+        // 粗端又把贴图拉长。按圈取周长等于把每圈单独剪开摊平, 横向密度恒定 —— 这是
+        // "贴图拉伸" 最直接的一条根因。
+        const uRing = TAU * f.radius * uvScaleU
         acc.vertex(
           px, py, pz,
           nx / nl, ny / nl, nz / nl,
-          (j / Mf) * uMeters, vCoord,
+          (j / Mf) * uRing, vCoord,
           clamp01(cr), clamp01(cg), clamp01(cb),
           wind, phase,
           origin.x, origin.y, origin.z,
@@ -2442,6 +2445,8 @@ function distanceBetween(acc, ia, ib) {
   const dz = p[ia * 3 + 2] - p[ib * 3 + 2]
   return Math.sqrt(dx * dx + dy * dy + dz * dz) || 1
 }
+
+
 
 
 
